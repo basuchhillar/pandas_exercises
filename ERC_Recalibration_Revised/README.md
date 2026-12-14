@@ -1,0 +1,65 @@
+# Income Protection ERC Proxy – v2 Revised Recalibration
+
+This folder continues the previous ERC proxy recalibration (`Income_Protection_ERC_Proxy_Databricks_Final.py` and its `outputs/` folder). The previous outputs are not changed.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `Income_Protection_ERC_Proxy_v2_Revised_Recalibration.py` | **Primary deliverable.** A self-contained Databricks notebook in source format. Upload it to the data-lake folder that holds the recalibration inputs and choose *Run all*. |
+| `Income_Protection_ERC_Proxy_v2_Revised_Recalibration.ipynb` | The same notebook in Jupyter format for review, generated from the `.py`, without outputs. |
+| `reference_run/` | **Local only, not committed** (see `.gitignore`). It holds the executed notebook and all outputs from the reference run on the supplied `ERC Recalibration.zip`. It contains actual capital figures and fitted results, so it is kept out of this public repository. |
+
+## How to run (Databricks)
+
+1. Put the `.py` file in the same folder as `ERC_Fit_Data_RP_Recalibrated.csv`, `ERC_Fit_Data_NLP_Recalibrated.csv`, `ERC_Run_Mapping.csv` and `ERC_Recalibration_Data_Validation.xlsx`. The folder can be a Workspace folder, a Unity Catalog Volume, `dbfs:/` or `abfss://`.
+2. *Run all.* The input folder is inferred from the notebook's location. To override it, use the `ERC_INPUT_DIR` environment variable, the `input_dir` widget, or `INPUT_DIR_OVERRIDE` in Section 0.
+3. Outputs go to a new sub-folder, `outputs_v2_revised_recalibration/`: 37 CSV tables, 21 charts, a summary workbook, a live-formula Excel calculator, the model file and metadata. The previous `outputs/` folder is only read, for comparison.
+4. Run time is about 5–10 minutes. It needs `numpy`, `pandas`, `scikit-learn`, `matplotlib`, `openpyxl` and `joblib`, all standard on Databricks Runtime.
+
+## Summary of the review
+
+**Kept from the previous work.** The data load and checks, the `log(VaR)` target, the seven `ln(1+x)` cashflow drivers, the rating factors, and the 75/25 holdout by pricing run.
+
+**Corrected.**
+1. *Validation.* One of the previous 4 folds held out both training STIP1 runs, which penalised the regression models. The primary validation is now leave-one-pricing-run-out, with model-point-grouped CV and the untouched holdout as independent checks.
+2. *Random Forest.* Its in-sample WAPE (2.5%) is less than half its independent WAPE (5.6%). The previous calibration factors and the "before" fit were computed from those in-sample predictions. On unseen model points it is less accurate than the recommended model. It responds to inputs as a step function, and with about 265,000 tree nodes it cannot be reproduced in Excel.
+3. *Calibration identifier and grain.* Factors are by `ERC_Run`, never by the shared pricing `Run`. They are set for every projection year and calculated separately for each term cohort.
+
+**Recommended model.** E2, the Spline-Interaction Ridge: restricted cubic splines, driver products, rating factors and rating-factor × driver slopes. That is 176 terms plus an intercept, evaluated in Excel as one `SUMPRODUCT`. Independent WAPE:
+
+| Validation | E2 | Previous Spline Ridge (E) | Random Forest (benchmark) |
+|---|---|---|---|
+| Leave-one-pricing-run-out | 7.0% | 12.6% | 5.6% |
+| Unseen model points | 8.3% | 14.9% | 10.6% |
+| Untouched holdout runs | 6.3% | 11.3% | 5.7% |
+
+Term, Term Remaining and projection year are not predictors. One pooled RP + NLP model predicts better than separate models. The RP-only fields help a separate RP model but add nothing to the pooled model. They are not used, and NLP values are never set to zero.
+
+**Calibration.** The factor for group *g* is `C_g = Σ Weight·Actual / Σ Weight·Proxy`, calculated for each `ERC_Run × Year × Term cohort` (2,400 factors). Every one of the 1,280 `ERC_Run × Year` aggregates reconciles exactly (maximum difference about 1e-14).
+- With `ERC_Run × Year` factors alone, the small term-10 cohort (entry age 55) is pushed further from its own capital. The term-cohort split removes this.
+- On model points the model never saw, the recommended factors halve the scenario-year error (2.9% → 1.2%) and improve model-point WAPE (8.44% → 8.04%). The structure is therefore genuine, not overfitting.
+
+**Cross-subsidy.** Offsetting error, as a percentage of capital, before → after calibration:
+
+| Level | Before | After |
+|---|---|---|
+| Between scenarios | 1.2% | 0 |
+| Between Guaranteed and Reviewable | 0.5% | 0 |
+| Between projection years | 0.9% | 0 |
+| Between term cohorts | 0.75% | 0 |
+
+Gross model-point error falls from 5.1% to 4.0% of capital. Model-point WAPE falls from 6.3% to 5.7%. No business segment is mis-stated by more than 0.25% in aggregate.
+
+**Verification.**
+- An independent re-implementation from the exported specification tables reproduces all 57,600 predictions (maximum relative difference 2e-14).
+- The Excel calculator, recalculated by LibreOffice, reproduces Python to 3e-14 on 576 sample rows, including the factor lookup.
+- The notebook stops if any scenario-year does not reconcile.
+
+## Open items for sign-off
+
+- Confirm with the owner of the ERC aggregation that the reported scenario capital is `Σ Weight × VaR`. If it is not, set `AGGREGATION_BASIS = None` and re-run.
+- Review the 27 factors outside 0.85–1.15. Most are in the end-of-term years of the Level / NRA scenarios.
+- There is a residual within-scenario sex pattern in the Level / STIP2 and Level / NRA scenarios (female over-stated, male under-stated). It is a raw-model limitation present before calibration and is a candidate for the next refinement.
+- The proxy captures the joint effect of the drivers. Do not use it to attribute capital to a single driver moved in isolation.
+- The exploratory notebook and earlier reports were not in the supplied package. Continuity with them is based on the structure described in the previous recalibration script.
