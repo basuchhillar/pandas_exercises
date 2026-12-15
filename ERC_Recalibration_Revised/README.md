@@ -94,3 +94,21 @@ Calibration (`ERC_Run × Year × Term`) improves aggregates but, applied to unse
 | Test B – unseen pricing runs | 17.8% | 6.7% |
 
 The target is `ln(1+VaR)` (Section 3.0 explains why not VaR or `ln(VaR)`). Test A is the best case; Test B is the guide for a genuinely new product configuration. No calibration in this version. Executed outputs stay local in the git-ignored `reference_run/`.
+
+---
+
+# v5 – a short stepwise formula plus boosted trees
+
+`Income_Protection_ERC_Proxy_v5_Stepwise_Plus_Boosted_Trees.py` (and output-free `.ipynb`) is written as a self-contained first-run notebook. Outputs go to `outputs_stepwise_plus_boosted_trees/`.
+
+- **Part 1:** 5 terms + intercept chosen by forward stepwise selection from the 7 cashflow drivers and their 28 products (the bend of the error curve; about 80% of the achievable improvement from 14% of the terms).
+- **Part 2:** gradient-boosted trees (200 trees, learning rate 0.1) on the Part 1 residual, using the drivers and rating factors. Every tree is a set of `IF` rules, exported to Excel. Depths 1–6 are compared on both tests; the depth of the final model is set in one cell (`CHOSEN_TREE_DEPTH`, Section 6.3). `None` uses the recommended depth.
+- Target `ln(1+VaR)`; Section 3.1 explains why not `ln(VaR)`, with the direct comparison in Sections 5.4 and 7.5 (`ln(VaR)` is marginally more accurate; `ln(1+VaR)` is kept for robustness to zero capital and consistency with the drivers).
+- No `Weight`, no RP-only fields, no Deferred Period or Benefit Period as predictors; no structural-checks section.
+
+| Mean error per projection | Best earlier model (E3) | Part 1 alone | Part 1 + trees (depth 6) |
+|---|---|---|---|
+| Test A – unseen model points | 16.4% | 13.4% | 3.2% |
+| Test B – unseen pricing runs (a benefit period held out) | 17.8% | 16.6% | 9.8% |
+
+The Excel calculator (192 rows, live nested `IF` per tree) reproduces Python to about 1e-14 under LibreOffice recalculation. Executed outputs stay local in the git-ignored `reference_run/`.
