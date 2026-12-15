@@ -1318,7 +1318,7 @@ save_chart(fig, "tree_depth")
 # COMMAND ----------
 
 # >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>  SET THE TREE DEPTH HERE  <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-CHOSEN_TREE_DEPTH = None        # None = use the recommendation below; or an integer such as 3
+CHOSEN_TREE_DEPTH = 6           # chosen by the model owner; None = use the recommendation below
 # >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
 
 best_worse = depth_table["Worse of the two"].min()
