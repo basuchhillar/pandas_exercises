@@ -4,7 +4,7 @@
 # MAGIC
 # MAGIC ## What this notebook does
 # MAGIC
-# MAGIC 1. **Follows the method used in the earlier notebooks** (`01_Exploration`, `02_Fit`, `03_Potential_Improvements`): a model of `log(VaR)` built on log-transformed cashflow drivers, **fitted without weights**, tested on a **policy-level 75/25 split stratified by deferred period (seed 42)**, with the whole policy kept together so that no projection year of a test policy is seen in training.
+# MAGIC 1. **Follows the method used in the earlier notebooks** (`01_Exploration`, `02_Fit`, `03_Potential_Improvements`): a model of the log of VaR (here `ln(1 + VaR)`, see Section 3) built on log-transformed cashflow drivers, **fitted without weights**, tested on a **policy-level 75/25 split stratified by deferred period (seed 42)**, with the whole policy kept together so that no projection year of a test policy is seen in training.
 # MAGIC 2. **Re-fits the earlier models first**, then adds a short ladder of improvements: all seven drivers, interactions between drivers, rating factors, smooth curves, and finally a small neural-network correction.
 # MAGIC 3. **Does not use Deferred Period or Benefit Period as predictors in any model.** They are used only to *report* accuracy by segment.
 # MAGIC 4. Reports a **small set of error measures**, each explained before it is first used (Section 4.1).
@@ -546,7 +546,7 @@ show(weight_share_dp, "Share of total Weight by deferred period (one scenario; s
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Chart 1 – Distribution of log(VaR)
+# MAGIC ### Chart 1 – Distribution of ln(1+VaR)
 # MAGIC
 # MAGIC **Why / question:** is VaR heavily skewed, and does a log scale give a regular distribution suitable for a log-linear (multiplicative) model?
 # MAGIC **Look for:** a roughly unimodal log distribution; long tails or separate humps would indicate segments that need their own effects.
@@ -554,12 +554,12 @@ show(weight_share_dp, "Share of total Weight by deferred period (one scenario; s
 # COMMAND ----------
 
 eda = data.copy()
-eda["log_VaR"] = np.log(eda[TARGET_COL])
+eda["log_VaR"] = np.log1p(eda[TARGET_COL])
 fig, axes = plt.subplots(1, 2, figsize=(12, 4.2))
 axes[0].hist(eda[TARGET_COL], bins=80, color=C_BEFORE)
 axes[0].set(title="VaR (capital scale)", xlabel="var_stochastic", ylabel="Rows")
 axes[1].hist(eda["log_VaR"], bins=60, color=C_BEFORE)
-axes[1].set(title="log(VaR)", xlabel="log(var_stochastic)", ylabel="Rows")
+axes[1].set(title="ln(1+VaR)", xlabel="ln(1+var_stochastic)", ylabel="Rows")
 fig.suptitle("Chart 1 – Distribution of stochastic VaR", y=1.02)
 save_chart(fig, "var_distribution")
 print(eda[TARGET_COL].describe().to_string())
@@ -567,12 +567,12 @@ print(eda[TARGET_COL].describe().to_string())
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Interpretation.** On the capital scale VaR is extremely right-skewed (median about 200, maximum above 13,000). On the log scale it is broad but regular. This supports, as before, modelling `log(VaR)` and treating effects as multiplicative. It also means that a few large model points dominate any £-weighted error measure such as WAPE, whereas the median absolute percentage error describes the typical model point; both are reported throughout.
+# MAGIC **Interpretation.** On the capital scale VaR is extremely right-skewed (median about 200, maximum above 13,000). On the log scale it is broad but regular. This supports, as before, modelling `ln(1+VaR)` and treating effects as multiplicative. It also means that a few large model points dominate any £-weighted error measure such as WAPE, whereas the median absolute percentage error describes the typical model point; both are reported throughout.
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Chart 2 – log(VaR) against the main cashflow drivers
+# MAGIC ### Chart 2 – ln(1+VaR) against the main cashflow drivers
 # MAGIC
 # MAGIC **Why / question:** how strongly does VaR follow the present values of commuted claims, claims in payment and premiums, and is the relationship straight on the log–log scale?
 # MAGIC **Look for:** tight bands (strong driver), curvature (needs splines), and separate RP/NLP bands (needs premium-segment effects).
@@ -588,25 +588,25 @@ for ax, (col, lab) in zip(axes, drivers):
         s = sample[sample["Premium Segment"].eq(seg)]
         ax.scatter(np.log1p(s[col].clip(lower=0)), s["log_VaR"], s=5, alpha=0.25, color=colr, label=seg)
     ax.set(xlabel=lab, title=col)
-axes[0].set_ylabel("log(VaR)")
+axes[0].set_ylabel("ln(1+VaR)")
 axes[0].legend(markerscale=3)
-fig.suptitle("Chart 2 – log(VaR) against the main cashflow drivers (8,000-row sample)", y=1.02)
+fig.suptitle("Chart 2 – ln(1+VaR) against the main cashflow drivers (8,000-row sample)", y=1.02)
 save_chart(fig, "drivers_scatter")
-driver_corr = pd.DataFrame([{"Driver": c, "Correlation with log(VaR)":
+driver_corr = pd.DataFrame([{"Driver": c, "Correlation with ln(1+VaR)":
                              np.corrcoef(np.log1p(eda[c].clip(lower=0)), eda["log_VaR"])[0, 1]}
                             for c, _ in drivers + [("Annual Sum at Risk Sick Lives BOY", ""),
                                                    ("Movement: Active Sick", ""), ("Movement: Sick Recovery", "")]])
-show(driver_corr, "Correlation of log(1 + driver) with log(VaR)")
+show(driver_corr, "Correlation of log(1 + driver) with ln(1+VaR)")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Interpretation.** All three present values are strongly related to log(VaR) (correlations about 0.93–0.94) but the bands are curved and fan out, and RP and NLP form visibly different bands against PV Premiums. A straight-line model on one or two drivers (models A and B) therefore cannot be adequate; the model needs curvature (splines) and the ability for the slope to differ between segments. The zero-PV points at the left edge are the final-year deferred-52 rows noted in Section 1.3.
+# MAGIC **Interpretation.** All three present values are strongly related to ln(1+VaR) (correlations about 0.93–0.94) but the bands are curved and fan out, and RP and NLP form visibly different bands against PV Premiums. A straight-line model on one or two drivers (models A and B) therefore cannot be adequate; the model needs curvature (splines) and the ability for the slope to differ between segments. The zero-PV points at the left edge are the final-year deferred-52 rows noted in Section 1.3.
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ### Chart 3 – log(VaR) by business segment
+# MAGIC ### Chart 3 – ln(1+VaR) by business segment
 # MAGIC
 # MAGIC **Why / question:** do contract, premium and benefit design shift the level of capital, and by how much relative to the spread within a segment?
 # MAGIC **Look for:** differences in medians (main effects) and differences in spread (effects that vary with the drivers).
@@ -622,8 +622,8 @@ for ax, c in zip(axes, seg_cols):
     ax.set_xticks(range(1, len(levels) + 1))
     ax.set_xticklabels(levels, rotation=20)
     ax.set_title(c)
-axes[0].set_ylabel("log(VaR)")
-fig.suptitle("Chart 3 – log(VaR) by business segment (boxes = interquartile range)", y=1.02)
+axes[0].set_ylabel("ln(1+VaR)")
+fig.suptitle("Chart 3 – ln(1+VaR) by business segment (boxes = interquartile range)", y=1.02)
 save_chart(fig, "segments_boxplot")
 
 # COMMAND ----------
@@ -748,8 +748,8 @@ model_view = data.assign(**{"Term Remaining": data[TERM_COL] - data[YEAR_COL] + 
 model_view["DefPeriod"] = model_view["DefPeriod"].astype(str)
 _s = model_view.sample(n=min(20000, len(model_view)), random_state=RANDOM_STATE)
 fig, ax = plt.subplots(figsize=(7.5, 5))
-sc = ax.scatter(np.log1p(_s["PV Claims"].clip(lower=0)), np.log(_s[TARGET_COL]), c=_s[YEAR_COL], s=4, alpha=0.35, cmap="viridis")
-ax.set(xlabel="ln(1 + PV Claims)", ylabel="ln(VaR)", title="Chart 7 – log(VaR) against log(PV Claims), coloured by projection year")
+sc = ax.scatter(np.log1p(_s["PV Claims"].clip(lower=0)), np.log1p(_s[TARGET_COL]), c=_s[YEAR_COL], s=4, alpha=0.35, cmap="viridis")
+ax.set(xlabel="ln(1 + PV Claims)", ylabel="ln(1+VaR)", title="Chart 7 – ln(1+VaR) against log(PV Claims), coloured by projection year")
 fig.colorbar(sc, ax=ax, label="Projection year")
 save_chart(fig, "log_var_vs_pv_claims")
 
@@ -758,11 +758,11 @@ save_chart(fig, "log_var_vs_pv_claims")
 fig, axes = plt.subplots(1, 3, figsize=(16, 4.8), sharey=True)
 for ax, dp in zip(axes, sorted(model_view["DefPeriod"].astype(str).unique(), key=int)):
     d = model_view[model_view["DefPeriod"].astype(str).eq(dp)].sample(n=6000, random_state=RANDOM_STATE, replace=False) if (model_view["DefPeriod"].astype(str).eq(dp)).sum() > 6000 else model_view[model_view["DefPeriod"].astype(str).eq(dp)]
-    sc = ax.scatter(np.log1p(d["PV Commuted Claims"].clip(lower=0)), np.log(d[TARGET_COL]), c=d["Term Remaining"], s=4, alpha=0.4, cmap="turbo")
+    sc = ax.scatter(np.log1p(d["PV Commuted Claims"].clip(lower=0)), np.log1p(d[TARGET_COL]), c=d["Term Remaining"], s=4, alpha=0.4, cmap="turbo")
     ax.set(xlabel="ln(1 + PV Commuted Claims)", title=f"Deferred period {dp}")
-axes[0].set_ylabel("ln(VaR)")
+axes[0].set_ylabel("ln(1+VaR)")
 fig.colorbar(sc, ax=list(axes), label="Term remaining (years)", fraction=0.02)
-fig.suptitle("Chart 8 – log(VaR) against log(PV Commuted Claims) by deferred period, coloured by term remaining", y=1.02)
+fig.suptitle("Chart 8 – ln(1+VaR) against log(PV Commuted Claims) by deferred period, coloured by term remaining", y=1.02)
 save_chart(fig, "log_var_vs_pv_commuted")
 
 # COMMAND ----------
@@ -774,6 +774,27 @@ save_chart(fig, "log_var_vs_pv_commuted")
 
 # MAGIC %md
 # MAGIC # 3. Feature engineering
+# MAGIC
+# MAGIC ## 3.0 The modelled quantity: `ln(1 + VaR)` – and why not VaR itself, or `ln(VaR)`
+# MAGIC
+# MAGIC Everything from here on – the exploration charts in Section 2 and the models in Section 4 – works on **`ln(1 + VaR)`**, the same `ln(1 + x)` transform that is applied to the cashflow drivers. Predictions are converted back with `VaR = EXP(prediction) × S − 1`, where `S` is the smearing factor of Section 4.3.
+# MAGIC
+# MAGIC **Why not model VaR directly?**
+# MAGIC - VaR is extremely right-skewed (median about 207, maximum about 13,400, 809 of 57,600 rows below 10). A model fitted on the raw scale is dominated by the few largest values and fits the small ones poorly, whereas the measure we care about (percentage error of each projection) treats every projection alike.
+# MAGIC - The relationship between VaR and its drivers is multiplicative: Charts 2, 7 and 8 are straight bands on the log scale and fan out on the raw scale, and capital should scale roughly proportionally with benefit amount. On the raw scale this would need heavy interaction terms to imitate.
+# MAGIC - A formula fitted on the raw scale can predict a **negative** VaR for some inputs, which is invalid. A formula on the log scale cannot.
+# MAGIC
+# MAGIC **Why not `ln(VaR)`?**
+# MAGIC - In the current data it would work (every VaR is positive; the smallest is 1.29). But `ln(VaR)` is undefined for a VaR of zero and extreme for a very small one, so a single zero in future data – a scenario or year with no capital – would stop the fit or distort it. `ln(1 + VaR)` is defined for every VaR ≥ 0.
+# MAGIC - It is consistent with the drivers, which already use `ln(1 + max(x, 0))`, and in Excel it is the same `LN(1 + …)` / `EXP(…) − 1` pattern.
+# MAGIC - For all but the smallest values the two are practically identical (for a VaR of 200 they differ by 0.5%). The transform only matters for the lowest values, where `ln(1 + VaR)` is slightly flatter: below 10 it compresses the scale a little, so small values are fitted slightly less tightly in percentage terms. Accuracy on those rows is reported in Section 5.
+# MAGIC
+# MAGIC The earlier notebooks modelled `log(VaR)`; the change is deliberate and is not expected to alter the conclusions.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 3.1 Drivers and rating factors
 # MAGIC
 # MAGIC **Drivers.** Seven cashflow and exposure measures enter as `ln(1 + max(x, 0))`. As in the earlier notebooks, the sums at risk are the **end-of-year (EOY)** values, and the log keeps genuine zeros (so the rows where PV of Commuted Claims is zero need no special treatment in the new models).
 # MAGIC
@@ -854,7 +875,7 @@ def rcs_term(z, knots, j):
 
 
 class TransparentRidge:
-    """Ridge regression on log(VaR) with an explicit, exportable term table.
+    """Ridge regression on ln(1+VaR) with an explicit, exportable term table.
 
     Terms: linear drivers; restricted-cubic-spline terms; optional pairwise products of drivers;
     one-hot rating factors; optional varying slopes (indicator of a non-reference level × driver);
@@ -1032,7 +1053,7 @@ def error_measures(frame, pred):
 # MAGIC
 # MAGIC | | Model | Form |
 # MAGIC |---|---|---|
-# MAGIC | **E1** | PV Commuted Claims | `ln VaR = a + b·ln(PVCC)` |
+# MAGIC | **E1** | PV Commuted Claims | `ln(1+VaR) = a + b·ln(PVCC)` |
 # MAGIC | **E2** | Final proposal of `02_Fit` | adds `ln(PV Claims)` |
 # MAGIC | **E3** | Best linear model of `03_Potential_Improvements` | adds Active Sick, Sick Recovery and one interaction (`ln(SAR Sick EOY) × ln(Sick Recovery)`) |
 # MAGIC
@@ -1046,7 +1067,7 @@ def error_measures(frame, pred):
 # MAGIC | **N4** | + curves and factor slopes | Smooth restricted cubic splines (6 knots) in each driver, and each rating factor allowed to change the slope of each driver; ridge-penalised (alpha 0.3) |
 # MAGIC | **N5** | N4 + neural-network correction | Average of three small `tanh` networks (two layers of 32 units) trained on what N4 gets wrong. Fixed seeds; weights frozen after training |
 # MAGIC
-# MAGIC N1–N4 are sums of terms: one `SUMPRODUCT` in Excel. N5 adds `TANH(SUMPRODUCT(...))` cells. All models are fitted on `ln(VaR)` and converted back with the standard smearing factor (the average of `exp(residual)` over the fitting rows), which removes the small downward bias of exponentiating a log-model.
+# MAGIC N1–N4 are sums of terms: one `SUMPRODUCT` in Excel. N5 adds `TANH(SUMPRODUCT(...))` cells. All models are fitted on `ln(1+VaR)` and converted back with `VaR = EXP(prediction) × S − 1`, where `S` is the standard smearing factor (the average of `exp(residual)` over the fitting rows), which removes the small downward bias of exponentiating a log-model.
 
 # COMMAND ----------
 
@@ -1083,16 +1104,16 @@ class SimpleLinear:
 
     def formula(self):
         names = self.columns + [f"{a}×{b}" for a, b in self.products]
-        return f"ln(VaR) = {self.intercept_:.4f} " + " ".join(f"{b:+.4f}·{n}" for b, n in zip(self.coef_, names))
+        return f"ln(1+VaR) = {self.intercept_:.4f} " + " ".join(f"{b:+.4f}·{n}" for b, n in zip(self.coef_, names))
 
 
 def fit_and_predict(make_model, fit_df, pred_df):
-    """Fit on ln(VaR); convert back with the smearing factor computed on the rows used for fitting."""
-    y = np.log(fit_df[TARGET_COL].to_numpy(float))
+    """Fit on ln(1+VaR); convert back with the smearing factor computed on the rows used for fitting."""
+    y = np.log1p(fit_df[TARGET_COL].to_numpy(float))
     m = make_model().fit(fit_df, y)
     keep = m.fit_rows(fit_df) if hasattr(m, "fit_rows") else np.ones(len(fit_df), bool)
     smear = float(np.mean(np.exp(np.clip(y[keep] - m.predict_log(fit_df)[keep], -20, 20))))
-    return np.exp(np.clip(m.predict_log(pred_df), -30, 30)) * smear, smear, m
+    return np.exp(np.clip(m.predict_log(pred_df), -30, 30)) * smear - 1.0, smear, m
 
 
 def make_spline_ridge():
@@ -1240,12 +1261,12 @@ save_chart(fig, "model_mape_both_tests")
 # MAGIC %md
 # MAGIC **Interpretation.** Read down the ladder (mean error, Test A / Test B):
 # MAGIC
-# MAGIC - **Earlier models** improve as variables are added – E1 39% / 40%, E2 23% / 31%, E3 16% / 18% – exactly the direction concluded in the earlier notebooks, but a linear formula in a few drivers leaves a typical projection 15–20% out, and only about 1 projection in 5 within ±5%.
-# MAGIC - **N1 (all seven drivers)** 13.5% / 15.1%; **N2 (interactions)** 9.3% / 12.9%. The interactions matter because the effect of one driver depends on the level of the others.
-# MAGIC - **N3 (rating factors)** 8.4% / 12.4% and **N4 (curves and factor slopes)** 6.7% / 10.6%: smaller, steady gains. Without deferred or benefit period, the factors can only correct for risk level.
-# MAGIC - **N5 (neural-network correction)** 1.2% / 7.2%. On Test A, 99% of projections are within ±5%.
+# MAGIC - **Earlier models** improve as variables are added – E1 39% / 41%, E2 24% / 32%, E3 16% / 18% – exactly the direction concluded in the earlier notebooks, but a linear formula in a few drivers leaves a typical projection 15–20% out, and only about 1 projection in 5 within ±5%.
+# MAGIC - **N1 (all seven drivers)** 13.7% / 15.3%; **N2 (interactions)** 9.5% / 13.2%. The interactions matter because the effect of one driver depends on the level of the others.
+# MAGIC - **N3 (rating factors)** 8.6% / 12.6% and **N4 (curves and factor slopes)** 6.7% / 10.6%: smaller, steady gains. Without deferred or benefit period, the factors can only correct for risk level.
+# MAGIC - **N5 (neural-network correction)** 1.2% / 6.7%. On Test A, 98% of projections are within ±5%.
 # MAGIC
-# MAGIC **Test B is much harder, and the honest message is in the gap.** On pricing runs the model has never seen, N5 is still the best model on every measure and halves the error of the best earlier model (17.6% → 7.2%), but only about half of projections (52%) are within ±5%, against 99% on Test A. The 1.2% in Test A therefore reflects interpolation between product configurations the model has seen; the 7.2% in Test B is the better guide to a genuinely new configuration. The weakest cases in Test B are Benefit Period NRA (12% mean error) and deferred period 1 (9%).
+# MAGIC **Test B is much harder, and the honest message is in the gap.** On pricing runs the model has never seen, N5 is still the best model on every measure and cuts the error of the best earlier model by more than half (17.8% → 6.7%), but only about half of projections (54%) are within ±5%, against 98% on Test A. The 1.2% in Test A therefore reflects interpolation between product configurations the model has seen; the 6.7% in Test B is the better guide to a genuinely new configuration. The weakest cases in Test B are Benefit Period NRA (10% mean error) and deferred period 1 (8%).
 # MAGIC
 # MAGIC **Selection rule (stated before choosing):** among models that can be written as Excel formulas, choose the one with the lowest *worse-of-the-two-tests* MAPE, provided it is also best or equal-best on WAPE and Within ±5% in both tests. The model is not chosen on WAPE alone.
 
@@ -1305,7 +1326,7 @@ save_chart(fig, "error_by_year")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Interpretation.** Chart 10: the earlier model scatters widely around the diagonal; the selected model's band is much narrower over the whole range. Chart 11: the earlier model's error varies by projection year; the selected model is low and nearly flat. Both are Test A (model points not seen in fitting); on unseen pricing runs (Test B) the selected model's mean error is 7.2% instead of 1.2% (Section 4.5), so treat Test A as the best case.
+# MAGIC **Interpretation.** Chart 10: the earlier model scatters widely around the diagonal; the selected model's band is much narrower over the whole range. Chart 11: the earlier model's error varies by projection year; the selected model is low and nearly flat. Both are Test A (model points not seen in fitting); on unseen pricing runs (Test B) the selected model's mean error is 6.7% instead of 1.2% (Section 4.5), so treat Test A as the best case.
 
 # COMMAND ----------
 
@@ -1438,7 +1459,7 @@ show(pair_ratios.round(4), "Median actual versus predicted ratios of matched pai
 
 # COMMAND ----------
 
-# MAGIC **Interpretation.** Both models are asked to reproduce a gap they have no explicit input for (Contract_Type and Premium Segment enter only in the improvement ladder, and the earlier model has no rating factors at all). The earlier model has no rating factors, so it predicts a ratio of exactly 1.00 and misses the Reviewable discount (actual 0.87 in deferred period 1, 0.93 in 13, 0.94 in 52). The selected model reproduces it to within about one percentage point (0.856, 0.923, 0.940) and NLP/RP to within 0.7 points, so the drivers and rating factors carry these effects even though Deferred Period is not an input.
+# MAGIC **Interpretation.** Both models are asked to reproduce a gap they have no explicit input for (Contract_Type and Premium Segment enter only in the improvement ladder, and the earlier model has no rating factors at all). The earlier model has no rating factors, so it predicts a ratio of exactly 1.00 and misses the Reviewable discount (actual 0.87 in deferred period 1, 0.93 in 13, 0.94 in 52). The selected model reproduces it to within about one percentage point (0.857, 0.925, 0.942) and NLP/RP to within 0.6 points, so the drivers and rating factors carry these effects even though Deferred Period is not an input.
 
 # COMMAND ----------
 
@@ -1454,7 +1475,7 @@ show(pair_ratios.round(4), "Median actual versus predicted ratios of matched pai
 # MAGIC 3. **Network input vector `u`:** the seven `zᵢ` standardised, `(zᵢ − μᵢ)/σᵢ`, followed by one indicator (1/0) per rating-factor level.
 # MAGIC 4. **Each network `s`:** `h¹ = TANH(W¹ u + b¹)`, `h² = TANH(W² h¹ + b²)`, `o_s = w³ · h² + b³`. Each hidden unit is one `TANH(SUMPRODUCT(...) + bias)`.
 # MAGIC 5. **Correction:** `c = mean over networks of o_s, then c × σ_target + μ_target`.
-# MAGIC 6. **Prediction:** `Prediction = EXP(η_E2 + c) × S`, with `S` the smearing factor.
+# MAGIC 6. **Prediction:** `Prediction = EXP(η_E2 + c) × S − 1`, with `S` the smearing factor.
 # MAGIC
 # MAGIC **Deterministic and reproducible.** Training uses fixed seeds. After training the weights are frozen, exported in full, and the workbook contains only arithmetic, `LN`, `EXP`, `TANH`, `SUMPRODUCT`, `IF`, ; nothing in Excel is random or iterative. The cell below re-implements the whole model *from the exported tables only* and checks that it reproduces the fitted predictions on all rows to better than 1e-9.
 
@@ -1539,7 +1560,7 @@ def score_from_specification(frame, terms, knots, nn_in, std, nnw, intercept_eta
                 h = np.tanh(h)
         outs.append(h.ravel())
     corr = np.mean(outs, axis=0) * ys + ym
-    return np.exp(eta + corr) * smear
+    return np.exp(eta + corr) * smear - 1.0
 
 
 spec_check = score_from_specification(model_data, excel_terms, knots_table, nn_inputs, nn_standardisation, nn_weights, base.intercept_,
@@ -1577,7 +1598,7 @@ def build_excel_calculator(path, sample):
         "Income Protection ERC proxy – Excel calculator (" + SELECTED_MODEL_NAME + "): regression backbone plus averaged tanh-network correction.",
         "Calculator: one row per model-point-year. Inputs, then z = LN(1+MAX(x,0)), then the E2 terms (coefficient in row 2), then the network inputs,",
         "then for each network its layer-1 units, layer-2 units and output. Eta = Intercept + SUMPRODUCT(coefficients, terms) + mean(network outputs) × scale + mean.",
-        "Prediction = EXP(Eta) × smearing. No calibration is applied in this version.",
+        "Prediction = EXP(Eta) × smearing − 1. No calibration is applied in this version.",
         "Sheets Parameters, Standardisation, Knots, Coefficients, N<k>_L1 / L2 / Out hold the complete specification.",
         "Python_Prediction is the notebook's value; Check = relative difference (about 1e-13).",
         "Term, Year, Deferred Period and Benefit Period are not predictors; Year and Term are shown only to identify the row.",
@@ -1696,7 +1717,7 @@ def build_excel_calculator(path, sample):
         outs = ",".join(f"{co}{r_i}" for _, _, co in net_cols)
         ws[f"{oc['Correction']}{r_i}"] = f"=AVERAGE({outs})*Parameters!$B$5+Parameters!$B$4"
         ws[f"{oc['Linear_Predictor']}{r_i}"] = f"={eta_col}{r_i}+{oc['Correction']}{r_i}"
-        ws[f"{oc['Prediction']}{r_i}"] = f"=EXP({oc['Linear_Predictor']}{r_i})*Parameters!$B$3"
+        ws[f"{oc['Prediction']}{r_i}"] = f"=EXP({oc['Linear_Predictor']}{r_i})*Parameters!$B$3-1"
         ws[f"{oc['Python_Prediction']}{r_i}"] = float(row["Python_Prediction"])
         ws[f"{oc['Check']}{r_i}"] = f"=ABS({oc['Prediction']}{r_i}/{oc['Python_Prediction']}{r_i}-1)"
     ws.freeze_panes = "E4"
@@ -1778,7 +1799,7 @@ def pair_txt(metric, test, fmt=pct):
 worse = seg_A[(seg_A["Cut"].ne("(all rows)")) & (seg_A["MAPE After"] >= seg_A["MAPE Before"])]
 exec_summary = pd.DataFrame([
     ("Selected model", AFTER), ("Best earlier-method model (the 'before')", BEFORE),
-    ("Not used as predictors", "Deferred Period, Benefit Period, Term, Year, Term Remaining, Weight, Count"), ("Fit", "unweighted; ln(VaR) with smearing"),
+    ("Not used as predictors", "Deferred Period, Benefit Period, Term, Year, Term Remaining, Weight, Count"), ("Fit", "unweighted; ln(1+VaR) target with smearing"),
     ("Test A  MAPE: before → after", pair_txt("MAPE", TA)), ("Test A  Median APE", pair_txt("Median APE", TA)), ("Test A  WAPE", pair_txt("WAPE", TA)),
     ("Test A  Within ±5%", pair_txt("Within ±5%", TA)), ("Test A  PV VaR MAPE", pair_txt("PV VaR MAPE", TA)),
     ("Test B  MAPE: before → after", pair_txt("MAPE", TB)), ("Test B  Median APE", pair_txt("Median APE", TB)), ("Test B  WAPE", pair_txt("WAPE", TB)),

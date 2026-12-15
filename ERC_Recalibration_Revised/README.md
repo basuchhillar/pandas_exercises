@@ -90,7 +90,7 @@ Calibration (`ERC_Run × Year × Term`) improves aggregates but, applied to unse
 
 | Mean error per projection | Best earlier model (E3) | Selected (N5) |
 |---|---|---|
-| Test A – unseen model points | 16.1% | 1.2% |
-| Test B – unseen pricing runs | 17.6% | 7.2% |
+| Test A – unseen model points | 16.4% | 1.2% |
+| Test B – unseen pricing runs | 17.8% | 6.7% |
 
-Test A is the best case; Test B is the guide for a genuinely new product configuration. No calibration in this version. Executed outputs stay local in the git-ignored `reference_run/`.
+The target is `ln(1+VaR)` (Section 3.0 explains why not VaR or `ln(VaR)`). Test A is the best case; Test B is the guide for a genuinely new product configuration. No calibration in this version. Executed outputs stay local in the git-ignored `reference_run/`.
