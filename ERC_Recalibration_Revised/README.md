@@ -81,3 +81,16 @@ Gross model-point error falls from 5.1% to 4.0% of capital. Model-point WAPE fal
 | Untouched holdout runs | 6.1% / 4.5% / 17.1% | 3.2% / 2.2% / 9.6% |
 
 Calibration (`ERC_Run × Year × Term`) improves aggregates but, applied to unseen model points, makes individual projections worse (row MAPE 3.6% → 4.3%); use the raw prediction for projection-level work. The Excel calculator reproduces Python to 3e-14 (LibreOffice recalculation, 576 rows). Executed outputs are kept local in the git-ignored `reference_run/`.
+
+---
+
+# v4 – earlier method versus an improved proxy
+
+`Income_Protection_ERC_Proxy_v4_Earlier_Method_vs_Improved.py` (and output-free `.ipynb`) re-fits the models of the earlier `01/02/03` notebooks (unweighted, log-linear in cashflow drivers, policy-level 75/25 split stratified by deferred period, seed 42, EOY sums at risk), then a ladder of improvements (all drivers, interactions, rating factors, splines and factor slopes, neural-network correction). Deferred Period and Benefit Period are **not** predictors anywhere; they only split the results, for all business, Guaranteed, Reviewable, RP and NLP. Five error measures (MAPE, median APE, WAPE, within ±5%, PV VaR MAPE), each explained before use.
+
+| Mean error per projection | Best earlier model (E3) | Selected (N5) |
+|---|---|---|
+| Test A – unseen model points | 16.1% | 1.2% |
+| Test B – unseen pricing runs | 17.6% | 7.2% |
+
+Test A is the best case; Test B is the guide for a genuinely new product configuration. No calibration in this version. Executed outputs stay local in the git-ignored `reference_run/`.
