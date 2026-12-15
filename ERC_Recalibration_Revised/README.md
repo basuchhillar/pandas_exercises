@@ -63,3 +63,21 @@ Gross model-point error falls from 5.1% to 4.0% of capital. Model-point WAPE fal
 - There is a residual within-scenario sex pattern in the Level / STIP2 and Level / NRA scenarios (female over-stated, male under-stated). It is a raw-model limitation present before calibration and is a candidate for the next refinement.
 - The proxy captures the joint effect of the drivers. Do not use it to attribute capital to a single driver moved in isolation.
 - The exploratory notebook and earlier reports were not in the supplied package. Continuity with them is based on the structure described in the previous recalibration script.
+
+---
+
+# v3 – accuracy at model-point-year (projection) level
+
+`Income_Protection_ERC_Proxy_v3_Row_Level_Proxy.py` (Databricks source; `.ipynb` is the output-free copy) targets the accuracy of each individual projection rather than aggregates. Outputs go to `outputs_v3_row_level_proxy/`.
+
+**Finding.** The v2 model (E2) reconciles aggregates but is only ~6% accurate per projection (mean absolute % error; ~55% of rows within ±5%). Its error is systematic (year-to-year error correlation 0.83; Guaranteed/Reviewable 0.85), and none of the unused cashflow columns improves it, so the cause is functional form, not missing inputs.
+
+**Model.** E2 regression backbone plus the average of three small `tanh` networks (2×32 units) fitted to E2's residual. Deterministic (fixed seeds, frozen weights) and reproducible in Excel with `LN`, `TANH`, `SUMPRODUCT`, `EXP`. Selected by a pre-stated rule (beat E2 on mean, median and tail in all three tests; no worse worst fold; minimise worst-case MAPE), not by lowest WAPE.
+
+| Mean / median / P95 error per projection | E2 | Selected |
+|---|---|---|
+| Unseen pricing runs (LORO, 12 runs) | 5.9% / 4.4% / 16.3% | 2.4% / 1.7% / 6.7% |
+| Unseen model points | 6.5% / 4.7% / 18.5% | 3.6% / 2.6% / 10.2% |
+| Untouched holdout runs | 6.1% / 4.5% / 17.1% | 3.2% / 2.2% / 9.6% |
+
+Calibration (`ERC_Run × Year × Term`) improves aggregates but, applied to unseen model points, makes individual projections worse (row MAPE 3.6% → 4.3%); use the raw prediction for projection-level work. The Excel calculator reproduces Python to 3e-14 (LibreOffice recalculation, 576 rows). Executed outputs are kept local in the git-ignored `reference_run/`.
