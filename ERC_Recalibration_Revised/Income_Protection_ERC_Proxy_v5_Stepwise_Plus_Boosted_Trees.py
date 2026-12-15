@@ -1812,7 +1812,85 @@ print(f"Excel calculator written with {len(calc_sample)} model-point-years and {
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC # 9. Outputs and summary
+# MAGIC # 9. Repeated 80/20 cross-validation of the final model
+# MAGIC
+# MAGIC **Why / question:** Test A used one 75/25 split and Test B held out whole benefit periods. A single split can be lucky or unlucky, so here the final model is checked again with the classic scheme: **fit on 4/5 of the policies, test on the other 1/5, and repeat 10 times with a different random split each time.** Every repeat re-does the whole fit – Part 1 terms re-selected, trees re-grown at the chosen depth, smearing factor recalculated – on the 80% only.
+# MAGIC
+# MAGIC - The split is by **policy** (pricing run + model point), so the Guaranteed and Reviewable scenarios of a policy, and all its projection years, are always on the same side.
+# MAGIC - Each split is stratified by deferred period, as in Test A. Seeds are fixed, so the result is reproducible.
+# MAGIC - The test sets of different repeats overlap (this is repeated random splitting, not 10-fold), which is fine for judging how much the accuracy moves from split to split.
+# MAGIC
+# MAGIC **What to look for:** a mean error close to Test A's, and a small spread between repeats. A wide spread would mean the result depends on which policies happen to be in the test set.
+
+# COMMAND ----------
+
+CV_REPEATS = 10
+CV_TEST_SIZE = 0.2
+
+
+def _cv_repeat(i):
+    with threadpool_limits(limits=1):
+        tr_pol, te_pol = train_test_split(policy_table, test_size=CV_TEST_SIZE, stratify=policy_table["DefPeriod"], random_state=RANDOM_STATE + i)
+        fit_df = model_data[model_data["Policy_ID"].isin(tr_pol["Policy_ID"])].reset_index(drop=True)
+        val_df = model_data[model_data["Policy_ID"].isin(te_pol["Policy_ID"])].reset_index(drop=True)
+        p, _, m = fit_and_predict(lambda: Part1PlusTrees(FINAL_DEPTH), fit_df, val_df)
+        return i, val_df, p, [pool_name(POOL[j]) for j in m.part1_.selected_]
+
+
+cv_out = Parallel(n_jobs=-1)(delayed(_cv_repeat)(i) for i in range(CV_REPEATS))
+cv_rows, cv_seg_rows = [], []
+for i, val_df, p, selected in cv_out:
+    em = error_measures(val_df, p)
+    cv_rows.append({"Repeat": i + 1, "Seed": RANDOM_STATE + i, "Test policies": val_df["Policy_ID"].nunique(), **em,
+                    "Part 1 terms selected": ", ".join(sorted(selected))})
+    a = val_df[TARGET_COL].to_numpy(float)
+    ape = np.abs(p - a) / a
+    for cut in ["DefPeriod", "Benefit Period", "Contract_Type", "Premium Segment"]:
+        for seg, idx in val_df.groupby(cut).indices.items():
+            cv_seg_rows.append({"Repeat": i + 1, "Cut": cut, "Segment": seg, "MAPE": float(ape[idx].mean()), "Within ±5%": float((ape[idx] <= 0.05).mean())})
+cv_results = pd.DataFrame(cv_rows)
+show(cv_results.drop(columns=["Part 1 terms selected"]).round(4), f"{CV_REPEATS} repeats: fit on 80% of policies, test on 20% (final model: {FINAL_NAME})")
+cv_summary = cv_results[MEASURE_COLS].agg(["mean", "std", "min", "max"]).T.reset_index(names="Measure")
+show(cv_summary.round(4), "Across the repeats")
+cv_segments = (pd.DataFrame(cv_seg_rows).groupby(["Cut", "Segment"])[["MAPE", "Within ±5%"]].agg(["mean", "std", "max"]).round(4))
+cv_segments.columns = [f"{a} – {b}" for a, b in cv_segments.columns]
+cv_segments = cv_segments.reset_index()
+show(cv_segments, "Mean error by segment across the repeats")
+term_sets = cv_results["Part 1 terms selected"].value_counts().rename_axis("Part 1 terms selected").reset_index(name="Repeats")
+final_set = ", ".join(sorted(part1_terms.loc[part1_terms["Type"] != "intercept", "Term"]))
+term_sets["Same as final model"] = term_sets["Part 1 terms selected"].eq(final_set)
+show(term_sets, "Which five Part 1 terms were selected in the repeats")
+
+# COMMAND ----------
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4.2))
+x = np.arange(1, CV_REPEATS + 1)
+axes[0].bar(x, cv_results["MAPE"] * 100, color=C_BEFORE)
+axes[0].axhline(cv_results["MAPE"].mean() * 100, color=C_AFTER, lw=2, label=f"mean {cv_results['MAPE'].mean():.1%}")
+axes[0].set(xlabel="Repeat", ylabel="MAPE (%)", title="Mean error per repeat")
+axes[0].set_xticks(x)
+axes[0].legend()
+axes[1].bar(x, cv_results["Within ±5%"] * 100, color=C_BEFORE)
+axes[1].axhline(cv_results["Within ±5%"].mean() * 100, color=C_AFTER, lw=2, label=f"mean {cv_results['Within ±5%'].mean():.1%}")
+axes[1].set(xlabel="Repeat", ylabel="Within ±5% (%)", title="Share of projections within ±5% per repeat")
+axes[1].set_xticks(x)
+axes[1].legend()
+fig.suptitle("Chart 15 – Final model, ten repeats of fit-on-80% / test-on-20%", y=1.02)
+save_chart(fig, "cv_repeats")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation.** Across the ten 80/20 splits the final model's mean error is **3.2%** (range 3.0% to 3.6%, standard deviation 0.2 points), median 2.3%, WAPE 4.0% (3.6% to 4.7%), present-value error 2.1%, and **79.9% of projections are within ±5%** (77.2% to 82.0%). Test A (3.2% and 79.5%) sits in the middle of this range, so the Test A result was not a lucky split. The pattern by segment is the same as before: Deferred Period 1 is weakest (4.4% on average, at most 5.1%, 66% within ±5%) and Deferred Period 52 strongest (2.5%); Benefit Period NRA 3.5%, STIP1 3.2%, STIP2 2.8%, STIP5 3.4%; Guaranteed 3.1% against Reviewable 3.3%; RP 3.2% against NLP 3.2%. Every segment's worst repeat stays below 5.2%.
+# MAGIC
+# MAGIC **The five Part 1 terms are not identical in every repeat.** The product of PV Commuted Claims and PV Claims and Sick Recovery² were selected in all ten, PV Claims and PV Commuted Claims in nine, and the fifth term varies (the final model's set appeared in 3 of 10, a variant with SAR Sick² in 5, and in one repeat a different set that uses PV Premiums). Accuracy barely moved in those repeats because the trees absorb whatever the last Part 1 term would have explained. It does mean the exact fifth term should not be over-interpreted; the first four are the stable core of Part 1.
+# MAGIC
+# MAGIC **What this test does and does not show.** The repeats split by policy within pricing runs the model has seen, so, like Test A, they measure accuracy on model points not used for fitting. They do not test new product configurations; for that, Test B (9.8% mean error with a whole benefit period held out) remains the guide.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 10. Outputs and summary
 # MAGIC
 # MAGIC All outputs go to the output sub-folder printed in Section 0. Nothing existing is overwritten.
 
@@ -1823,6 +1901,7 @@ tables = {
     "04_target_check_part1": target_check, "05_target_check_final": target_check_final, "06_split_summary": split_summary,
     "07_segments_testA": seg_A, "08_segments_testB": seg_B, "09_pair_ratios": pair_ratios,
     "10_final_parameters": final_parameters, "11_part1_terms": part1_terms,
+    "13_cv_repeats": cv_results, "14_cv_summary": cv_summary, "15_cv_segments": cv_segments, "16_cv_part1_term_sets": term_sets,
 }
 for name, frame in tables.items():
     save_csv(frame, name)

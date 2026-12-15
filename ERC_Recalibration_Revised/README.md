@@ -104,6 +104,7 @@ The target is `ln(1+VaR)` (Section 3.0 explains why not VaR or `ln(VaR)`). Test 
 - **Part 1:** 5 terms + intercept chosen by forward stepwise selection from the 7 cashflow drivers and their 28 products (the bend of the error curve; about 80% of the achievable improvement from 14% of the terms).
 - **Part 2:** gradient-boosted trees (200 trees, learning rate 0.1) on the Part 1 residual, using the drivers and rating factors. Every tree is a set of `IF` rules, exported to Excel. Depths 1–6 are compared on both tests; the depth of the final model is set in one cell (`CHOSEN_TREE_DEPTH`, Section 6.3). `None` uses the recommended depth.
 - Target `ln(1+VaR)`; Section 3.1 explains why not `ln(VaR)`, with the direct comparison in Sections 5.4 and 7.5 (`ln(VaR)` is marginally more accurate; `ln(1+VaR)` is kept for robustness to zero capital and consistency with the drivers).
+- Section 9: ten repeats of fit-on-80% / test-on-20% (by policy, stratified by deferred period) of the whole final-model fit: mean error 3.2% (3.0–3.6%), 79.9% within ±5% (77–82%).
 - No `Weight`, no RP-only fields, no Deferred Period or Benefit Period as predictors; no structural-checks section.
 
 | Mean error per projection | Best earlier model (E3) | Part 1 alone | Part 1 + trees (depth 6) |
