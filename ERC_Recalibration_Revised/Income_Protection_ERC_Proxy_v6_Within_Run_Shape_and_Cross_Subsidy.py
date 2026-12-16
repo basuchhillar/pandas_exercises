@@ -109,9 +109,13 @@ TREE_SEED = 0                      # fixed: the fit is deterministic
 # The depth that is carried into the final model is set in Section 6.3 (CHOSEN_TREE_DEPTH).
 
 # ---- Chart palette -------------------------------------------------------------
-C_BEFORE, C_AFTER = "#257de0", "#f47230"
-C_RP, C_NLP = "#00b894", "#6a4ce2"
-C_GUAR, C_REV = "#257de0", "#f47230"
+# Each run attribute keeps the same colours in every chart, so a colour never means two things.
+C_GUAR, C_REV = "#257de0", "#f47230"          # contract type: Guaranteed blue, Reviewable orange
+C_RP, C_NLP = "#00b894", "#6a4ce2"            # premium segment: RP teal, NLP purple
+C_ESC, C_LEV = "#c2185b", "#9a7b00"           # benefit type: Escalating crimson, Level olive
+DP_COLOURS = {"1": "#1f1f1f", "13": "#6e6e6e", "52": "#b0b0b0"}   # deferred period: dark to light grey
+# Charts that compare models or test sets use black and grey with different line styles and markers.
+C_INK, C_MID = "#1f1f1f", "#6e6e6e"
 C_GREY = "#8c8c8c"
 plt.rcParams.update({
     "figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.25, "axes.spines.top": False,
@@ -509,11 +513,10 @@ show(pd.crosstab([mp_cells["DefPeriod"]], mp_cells["Term"]).reset_index(), "Mode
 
 eda = data.copy()
 eda["log_VaR"] = np.log1p(eda[TARGET_COL])
-DP_COLOURS = {"1": "#257de0", "13": "#f47230", "52": "#00b894"}
 fig, axes = plt.subplots(1, 3, figsize=(17, 4.2))
-axes[0].hist(eda[TARGET_COL], bins=80, color=C_BEFORE)
+axes[0].hist(eda[TARGET_COL], bins=80, color=C_GREY)
 axes[0].set(title="VaR (capital scale)", xlabel="var_stochastic", ylabel="Rows")
-axes[1].hist(eda["log_VaR"], bins=60, color=C_BEFORE)
+axes[1].hist(eda["log_VaR"], bins=60, color=C_GREY)
 axes[1].set(title="ln(1+VaR)", xlabel="ln(1+var_stochastic)", ylabel="Rows")
 bins = np.linspace(eda["log_VaR"].min(), eda["log_VaR"].max(), 61)
 for dp, colr in DP_COLOURS.items():
@@ -543,8 +546,8 @@ show(eda.groupby(eda["DefPeriod"].astype(str))["log_VaR"].describe()[["count", "
 # COMMAND ----------
 
 sample = eda.sample(n=min(8000, len(eda)), random_state=RANDOM_STATE)   # rows in random order, so neither segment hides the other
-drivers = [("PV Commuted Claims", "log(1 + PV Commuted Claims)"), ("PV Claims", "log(1 + PV Claims)"),
-           ("PV Premiums", "log(1 + PV Premiums)")]
+drivers = [("PV Commuted Claims", "ln(1 + PV Commuted Claims)"), ("PV Claims", "ln(1 + PV Claims)"),
+           ("PV Premiums", "ln(1 + PV Premiums)")]
 seg_colour = np.where(sample["Premium Segment"].eq("RP"), C_RP, C_NLP)
 fig, axes = plt.subplots(1, 3, figsize=(15, 4.4), sharey=True)
 for ax, (col, lab) in zip(axes, drivers):
@@ -563,7 +566,7 @@ driver_corr = pd.DataFrame([{"Driver": c, "Correlation with ln(1+VaR)":
                                                              if (eda[c] == 0).any() else "")}
                             for c, _ in drivers + [("Annual Sum at Risk Sick Lives EOY", ""),
                                                    ("Movement: Active Sick", ""), ("Movement: Sick Recovery", "")]])
-show(driver_corr, "Correlation of log(1 + driver) with ln(1+VaR)")
+show(driver_corr, "Correlation of ln(1 + driver) with ln(1+VaR)")
 
 # COMMAND ----------
 
@@ -587,12 +590,12 @@ fig, axes = plt.subplots(1, len(seg_cols), figsize=(17, 4.2), sharey=True)
 for ax, c in zip(axes, seg_cols):
     levels = sorted(eda[c].astype(str).unique(), key=lambda v: (len(v), v))
     ax.boxplot([eda.loc[eda[c].astype(str).eq(l), "log_VaR"] for l in levels], showfliers=False,
-               medianprops=dict(color=C_AFTER, linewidth=2))
+               medianprops=dict(color=C_INK, linewidth=2))
     ax.set_xticks(range(1, len(levels) + 1))
     ax.set_xticklabels(levels, rotation=20)
     ax.set_title(c)
 axes[0].set_ylabel("ln(1+VaR)")
-fig.suptitle("Chart 3 – ln(1+VaR) by business segment, pooled over runs (boxes = interquartile range)", y=1.02)
+fig.suptitle("Chart 3 – ln(1+VaR) by business segment, pooled over runs (line = median, box = interquartile range, whiskers = 1.5 × IQR)", y=1.02)
 save_chart(fig, "segments_boxplot")
 show(pd.concat([eda.groupby(c)["log_VaR"].median().rename("Median ln(1+VaR)").reset_index().rename(columns={c: "Level"}).assign(Field=c) for c in seg_cols])[["Field", "Level", "Median ln(1+VaR)"]].round(2), "Median ln(1+VaR) by level")
 
@@ -641,7 +644,7 @@ for f in SHAPE_FACTORS:
 ATTR_COLOURS = ["#257de0", "#f47230", "#00b894", "#6a4ce2"]
 # One panel per benefit period; inside a panel every run has its own style:
 # colour = benefit type, line style = contract type, marker = premium segment.
-BT_COLOUR = {"Escalating": "#257de0", "Level": "#f47230"}
+BT_COLOUR = {"Escalating": C_ESC, "Level": C_LEV}
 CT_STYLE = {"Guaranteed": "-", "Reviewable": "--"}
 PS_MARKER = {"RP": "o", "NLP": "s"}
 BENEFIT_PERIODS = sorted(shape_df["Benefit Period"].astype(str).unique())
@@ -712,7 +715,7 @@ show(shape_gaps.sort_values("Gap (max/min − 1)", ascending=False).head(15).rou
 # MAGIC - **Benefit type: 9 of 17 levels above 5%.** Age 55 (term 10) is 0.828 in Escalating runs against 1.172 in Level runs, and age 25 (term 40) is 1.121 against 0.879. Occupation class also separates by benefit type (gaps of 7.2% and 9.4%). Hypothesis: escalation increases benefits along the term, so long-term policies carry relatively more capital.
 # MAGIC - **Contract type: 4 of 17 levels above 5%:** the final-year band (Guaranteed 0.912, Reviewable 1.088), the 2–5 year band (12.6%), and deferred 13 and 52 (8.4% and 10.3%). These are the Reviewable discount of Chart 4: it is smallest in the final years and for the longer deferred periods, so Reviewable capital is relatively larger there.
 # MAGIC
-# MAGIC In the chart, benefit period shows as differences between panels, benefit type as blue against orange within a panel, and contract type as dashed (Reviewable) against solid (Guaranteed): at deferred 13 and 52 the dashed lines sit above the solid ones in every panel. Lines differing only in premium segment (circle against square) lie on top of each other.
+# MAGIC In the chart, benefit period shows as differences between panels, benefit type as crimson (Escalating) against olive (Level) within a panel, and contract type as dashed (Reviewable) against solid (Guaranteed): at deferred 13 and 52 the dashed lines sit above the solid ones in every panel. Lines differing only in premium segment (circle against square) lie on top of each other.
 # MAGIC
 # MAGIC Run to run, relative capital ranges from 0.555 to 1.399 for deferred 52, 0.674 to 1.324 for age 55 and 0.443 to 1.397 for the final-year band. Occupation class and smoker stay within about ±7% and ±3%. A difference in the actual shape between groups of runs does not by itself mean a separate model is needed: the pooled model has the rating factors and drivers and may reproduce these shapes already. What matters is whether the model's errors after rescaling follow an attribute (Section 7.6). Separate models by contract type, benefit type and premium segment are built and tested in Section 7.7.
 
@@ -813,15 +816,15 @@ tr_bands = [0, 1, 2, 3, 5, 10, 15, 20, 30, 40]
 ratio_df["TR band"] = pd.cut(ratio_df["Term Remaining"], tr_bands)
 ratio_summary = (ratio_df.groupby(["DefPeriod", "TR band"], observed=True)["R_over_G"].median().unstack("DefPeriod"))
 fig, axes = plt.subplots(1, 2, figsize=(13, 4.3))
-for dp, colr in zip(sorted(ratio_df["DefPeriod"].unique()), ["#257de0", "#f47230", "#00b894"]):
-    axes[0].plot(range(len(ratio_summary)), ratio_summary[dp], marker="o", lw=2, color=colr, label=f"DefPeriod {dp}")
+for dp in sorted(ratio_df["DefPeriod"].unique()):
+    axes[0].plot(range(len(ratio_summary)), ratio_summary[dp], marker="o", lw=2, color=DP_COLOURS[str(dp)], label=f"DefPeriod {dp}")
 axes[0].set_xticks(range(len(ratio_summary)))
 axes[0].set_xticklabels([str(b) for b in ratio_summary.index], rotation=30)
 axes[0].set(xlabel="Term remaining band (years) – diagnostic only", ylabel="Median VaR ratio R / G",
             title="R/G ratio by time to expiry and deferred period")
 axes[0].legend()
-axes[1].hist(ratio_df["R_over_G"], bins=60, color=C_GREY)
-axes[1].axvline(ratio_df["R_over_G"].mean(), color=C_AFTER, lw=2, label=f"mean {ratio_df['R_over_G'].mean():.3f}")
+axes[1].hist(ratio_df["R_over_G"], bins=60, color="#c8c8c8")
+axes[1].axvline(ratio_df["R_over_G"].mean(), color=C_INK, lw=2, label=f"mean {ratio_df['R_over_G'].mean():.3f}")
 axes[1].set(xlabel="VaR ratio R / G (same pricing run, model point, year)", ylabel="Rows",
             title="Spread of the R/G ratio")
 axes[1].legend()
@@ -968,12 +971,13 @@ rp_nlp = (data[data["Premium Segment"].eq("RP")][pair_keys + [TARGET_COL, "DefPe
           .merge(data[data["Premium Segment"].eq("NLP")][pair_keys + [TARGET_COL]], on=pair_keys, suffixes=("_RP", "_NLP")))
 rp_nlp["NLP_over_RP"] = rp_nlp[f"{TARGET_COL}_NLP"] / rp_nlp[f"{TARGET_COL}_RP"]
 fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
-axes[0].scatter(rp_nlp[f"{TARGET_COL}_RP"], rp_nlp[f"{TARGET_COL}_NLP"], s=4, alpha=0.2, color=C_NLP)
+axes[0].scatter(rp_nlp[f"{TARGET_COL}_RP"], rp_nlp[f"{TARGET_COL}_NLP"], s=4, alpha=0.2, color=C_MID, label="Matched pair")
 lim = [rp_nlp[[f"{TARGET_COL}_RP", f"{TARGET_COL}_NLP"]].min().min(), rp_nlp[[f"{TARGET_COL}_RP", f"{TARGET_COL}_NLP"]].max().max()]
-axes[0].plot(lim, lim, ls="--", color=C_GREY, lw=1.5)
+axes[0].plot(lim, lim, ls="--", color=C_INK, lw=1.2, label="NLP = RP")
 axes[0].set(xscale="log", yscale="log", xlabel="RP VaR", ylabel="NLP VaR", title="Matched RP and NLP model-point-years")
-for dp, colr in zip(sorted(rp_nlp["DefPeriod"].unique()), ["#257de0", "#f47230", "#00b894"]):
-    axes[1].hist(rp_nlp.loc[rp_nlp["DefPeriod"].eq(dp), "NLP_over_RP"], bins=60, alpha=0.6, color=colr, label=f"DefPeriod {dp}")
+axes[0].legend(loc="upper left", markerscale=3)
+for dp in sorted(rp_nlp["DefPeriod"].unique()):
+    axes[1].hist(rp_nlp.loc[rp_nlp["DefPeriod"].eq(dp), "NLP_over_RP"], bins=60, histtype="step", lw=2, color=DP_COLOURS[str(dp)], label=f"DefPeriod {dp}")
 axes[1].set(xlabel="NLP VaR / RP VaR", ylabel="Rows", title="Ratio by deferred period")
 axes[1].legend()
 fig.suptitle("Chart 5 – RP versus NLP capital on matched contract, benefit, model point and year", y=1.02)
@@ -1030,7 +1034,7 @@ _s = model_view.sample(n=min(20000, len(model_view)), random_state=RANDOM_STATE)
 fig, ax = plt.subplots(figsize=(7.5, 5))
 year_norm = matplotlib.colors.Normalize(vmin=1, vmax=int(model_view[YEAR_COL].max()))
 ax.scatter(np.log1p(_s["PV Claims"].clip(lower=0)), np.log1p(_s[TARGET_COL]), c=_s[YEAR_COL], s=4, alpha=0.35, cmap="viridis", norm=year_norm)
-ax.set(xlabel="ln(1 + PV Claims)", ylabel="ln(1+VaR)", title="Chart 7 – ln(1+VaR) against log(PV Claims), coloured by projection year")
+ax.set(xlabel="ln(1 + PV Claims)", ylabel="ln(1+VaR)", title="Chart 7 – ln(1+VaR) against ln(1 + PV Claims), coloured by projection year")
 fig.colorbar(matplotlib.cm.ScalarMappable(norm=year_norm, cmap="viridis"), ax=ax, label="Projection year")   # opaque scale, same colours as the points
 save_chart(fig, "log_var_vs_pv_claims")
 
@@ -1044,7 +1048,7 @@ for ax, dp in zip(axes, sorted(model_view["DefPeriod"].astype(str).unique(), key
     ax.set(xlabel="ln(1 + PV Commuted Claims)", title=f"Deferred period {dp}")
 axes[0].set_ylabel("ln(1+VaR)")
 fig.colorbar(matplotlib.cm.ScalarMappable(norm=tr_norm, cmap="turbo"), ax=list(axes), label="Term remaining (years)", fraction=0.02)
-fig.suptitle("Chart 8 – ln(1+VaR) against log(PV Commuted Claims) by deferred period, coloured by term remaining", y=1.02)
+fig.suptitle("Chart 8 – ln(1+VaR) against ln(1 + PV Commuted Claims) by deferred period, coloured by term remaining", y=1.02)
 save_chart(fig, "log_var_vs_pv_commuted")
 
 # COMMAND ----------
@@ -1575,10 +1579,10 @@ print(", ".join(f"{i + 1}. {pool_name(POOL[j])}" for i, j in enumerate(terms_dem
 # COMMAND ----------
 
 fig, ax = plt.subplots(figsize=(9.5, 4.8))
-ax.plot(stepwise_table["Terms"], stepwise_table["MAPE – Test A"] * 100, marker="o", lw=2, color=C_BEFORE, label="Test A – unseen model points")
-ax.plot(stepwise_table["Terms"], stepwise_table["MAPE – Test B"] * 100, marker="o", lw=2, color=C_AFTER, label="Test B – unseen pricing runs")
+ax.plot(stepwise_table["Terms"], stepwise_table["MAPE – Test A"] * 100, marker="o", lw=2, color=C_INK, label="Test A – unseen model points")
+ax.plot(stepwise_table["Terms"], stepwise_table["MAPE – Test B"] * 100, marker="s", ls="--", lw=2, color=C_MID, label="Test B – unseen pricing runs")
 e3 = [r for r in result_rows if r["Model"].startswith("E3")]
-for r_, colr, lab in zip(e3, [C_BEFORE, C_AFTER], ["Test A", "Test B"]):
+for r_, colr, lab in zip(e3, [C_INK, C_MID], ["Test A", "Test B"]):
     ax.axhline(r_["MAPE"] * 100, color=colr, ls=":", lw=1.2, label=f"Best earlier-work model (E3), {lab}")
 ax.axvline(PART1_TERMS, color=C_GREY, ls="--", lw=1)
 ax.text(PART1_TERMS + 0.3, ax.get_ylim()[1] * 0.93, f"{PART1_TERMS} terms", color=C_GREY, fontsize=9)
@@ -1775,19 +1779,19 @@ show(depth_table.round(4), "Part 1 + boosted trees by tree depth")
 
 fig, axes = plt.subplots(1, 2, figsize=(13, 4.6))
 ax = axes[0]
-ax.plot(depth_table["Depth"], depth_table["MAPE – Test A"] * 100, marker="o", lw=2, color=C_BEFORE, label="Test A – unseen model points")
-ax.plot(depth_table["Depth"], depth_table["MAPE – Test B"] * 100, marker="o", lw=2, color=C_AFTER, label="Test B – unseen pricing runs")
-ax.axhline(p1a["MAPE"] * 100, color=C_BEFORE, ls=":", lw=1.2, label="Part 1 alone, Test A")
-ax.axhline(p1b["MAPE"] * 100, color=C_AFTER, ls=":", lw=1.2, label="Part 1 alone, Test B")
+ax.plot(depth_table["Depth"], depth_table["MAPE – Test A"] * 100, marker="o", lw=2, color=C_INK, label="Test A – unseen model points")
+ax.plot(depth_table["Depth"], depth_table["MAPE – Test B"] * 100, marker="s", ls="--", lw=2, color=C_MID, label="Test B – unseen pricing runs")
+ax.axhline(p1a["MAPE"] * 100, color=C_INK, ls=":", lw=1.2, label="Part 1 alone, Test A")
+ax.axhline(p1b["MAPE"] * 100, color=C_MID, ls=":", lw=1.2, label="Part 1 alone, Test B")
 ax.set(xlabel="Tree depth", ylabel="MAPE (%)", title="Mean error by depth (dotted = Part 1 alone)")
 ax.set_ylim(0, None)
 ax.legend(loc="lower left")
 ax = axes[1]
-ax.plot(depth_table["Depth"], depth_table["Within ±5% – A"] * 100, marker="o", lw=2, color=C_BEFORE, label="Test A")
-ax.plot(depth_table["Depth"], depth_table["Within ±5% – B"] * 100, marker="o", lw=2, color=C_AFTER, label="Test B")
+ax.plot(depth_table["Depth"], depth_table["Within ±5% – A"] * 100, marker="o", lw=2, color=C_INK, label="Test A")
+ax.plot(depth_table["Depth"], depth_table["Within ±5% – B"] * 100, marker="s", ls="--", lw=2, color=C_MID, label="Test B")
 ax.set(xlabel="Tree depth", ylabel="Projections within ±5% (%)", title="Share within ±5% by depth")
 ax2 = ax.twinx()
-bars = ax2.bar(depth_table["Depth"], depth_table["Rules (leaves)"], width=0.5, color=C_GREY, alpha=0.25, label="Rules (leaves), right axis")
+bars = ax2.bar(depth_table["Depth"], depth_table["Rules (leaves)"], width=0.5, color="#c8c8c8", alpha=0.6, label="Rules (leaves), right axis")
 ax2.set_ylabel("Rules (leaves) in the model", color=C_GREY)
 ax2.grid(False)
 h1, l1 = ax.get_legend_handles_labels()
@@ -1880,18 +1884,18 @@ fig, axes = plt.subplots(1, 3, figsize=(17, 5.2), sharex=True, sharey=True)
 lo, hi = float(np.log10(test_data[TARGET_COL].min())), float(np.log10(test_data[TARGET_COL].max()))
 for ax, (lab, p), nm in zip(axes, pred_A.items(), [BEFORE, MID, AFTER]):
     hb = ax.hexbin(np.log10(test_data[TARGET_COL]), np.log10(np.maximum(p, 1e-3)), gridsize=60, bins="log", cmap="Blues", mincnt=1, extent=(lo, hi, lo, hi))
-    ax.plot([lo, hi], [lo, hi], color=C_AFTER, lw=1.2)
+    ax.plot([lo, hi], [lo, hi], color=C_INK, lw=1.2, ls="--")
     ax.set(xlabel="Actual VaR, log10", title=f"{nm if lab == 'Part 1' else lab + ': ' + nm}\nMAPE {error_measures(test_data, p)['MAPE']:.1%}")
     ax.grid(False)
 axes[0].set_ylabel("Predicted VaR, log10")
 fig.colorbar(hb, ax=list(axes), label="Projections per hexagon", fraction=0.02)
-fig.suptitle("Chart 11 – Predicted against actual VaR, Test A (orange line = perfect)", y=1.01)
+fig.suptitle("Chart 11 – Predicted against actual VaR, Test A (dashed line = perfect)", y=1.01)
 save_chart(fig, "actual_vs_predicted")
 
 fig, ax = plt.subplots(figsize=(9.5, 4.5))
-for lab, p, colr in [("Before: " + BEFORE, pred_A["Before"], C_GREY), ("Part 1 alone", pred_A["Part 1"], C_BEFORE), ("After: " + AFTER, pred_A["After"], C_AFTER)]:
+for lab, p, colr, ls_ in [("Before: " + BEFORE, pred_A["Before"], "#b0b0b0", ":"), ("Part 1 alone", pred_A["Part 1"], C_MID, "--"), ("After: " + AFTER, pred_A["After"], C_INK, "-")]:
     ape = pd.Series(np.abs(p - test_data[TARGET_COL].to_numpy()) / test_data[TARGET_COL].to_numpy()).groupby(test_data[YEAR_COL].to_numpy()).mean() * 100
-    ax.plot(ape.index, ape.values, lw=2, color=colr, label=lab)
+    ax.plot(ape.index, ape.values, lw=2, color=colr, ls=ls_, label=lab)
 ax.set(xlabel="Projection year", ylabel="MAPE (%)", title="Chart 12 – Mean absolute % error by projection year, Test A")
 ax.legend()
 save_chart(fig, "error_by_year")
@@ -1986,7 +1990,17 @@ save_chart(fig, "dp_bp_by_group")
 
 hm = seg_A[(seg_A["Cut"].ne("(all rows)")) & (seg_A["Rows"] >= 50)].copy()
 hm["Level"] = hm["Cut"] + " = " + hm["Segment"].astype(str)
-grid = hm.pivot(index="Scope", columns="Level", values="MAPE After").reindex(list(SCOPES))
+hm["Segment"] = hm["Segment"].astype(str)
+YEAR_BAND_ORDER = ["1", "2-5", "6-10", "11-25", "26-40"]
+def _level_key(cut, seg):
+    if cut == "Year band":
+        return YEAR_BAND_ORDER.index(seg) if seg in YEAR_BAND_ORDER else 99
+    try:
+        return float(seg)
+    except ValueError:
+        return seg
+level_order = [f"{c} = {s}" for c in CUTS for s in sorted(hm.loc[hm["Cut"].eq(c), "Segment"].unique(), key=lambda s, c=c: _level_key(c, s))]
+grid = hm.pivot(index="Scope", columns="Level", values="MAPE After").reindex(index=list(SCOPES), columns=level_order)
 fig, ax = plt.subplots(figsize=(16, 3.8))
 im = ax.imshow(grid.to_numpy() * 100, aspect="auto", cmap="Blues", vmin=0)
 ax.set_xticks(range(grid.shape[1]))
@@ -2108,7 +2122,7 @@ show(target_check_final.round(4), f"Final model (depth {FINAL_DEPTH}) fitted on 
 # COMMAND ----------
 
 final_cv_pred = cv_fold_predictions(lambda: Part1PlusTrees(FINAL_DEPTH), model_data)
-HELD_OUT = {"5-fold CV by policy": {AFTER: final_cv_pred}, "Test B – unseen benefit period": {AFTER: test_b_pred[AFTER]}}
+HELD_OUT = {"5-fold CV by policy": {AFTER: final_cv_pred}, "Test B – unseen pricing runs": {AFTER: test_b_pred[AFTER]}}
 pricing_rows, cross_cells = [], {}
 for held, preds in HELD_OUT.items():
     for nm, p in preds.items():
@@ -2274,7 +2288,7 @@ for held, preds in HELD_OUT.items():
 for nm, make in ALTERNATIVES.items():
     p_cv = cv_fold_predictions(make, model_data)
     p_b = cv_group_predictions(make, model_data)
-    for held, p in (("5-fold CV by policy", p_cv), ("Test B – unseen benefit period", p_b)):
+    for held, p in (("5-fold CV by policy", p_cv), ("Test B – unseen pricing runs", p_b)):
         summ, cells = pricing_tests(model_data, p, nm)
         alt_rows.append({"Held-out set": held, **summ})
         alt_cells[(held, nm)] = cells
@@ -2575,17 +2589,18 @@ show(term_sets, "Which five Part 1 terms were selected in the repeats")
 
 fig, axes = plt.subplots(1, 2, figsize=(12, 4.2))
 x = np.arange(1, CV_REPEATS + 1)
-axes[0].bar(x, cv_results["MAPE"] * 100, color=C_BEFORE)
-axes[0].axhline(cv_results["MAPE"].mean() * 100, color=C_AFTER, lw=2, label=f"mean {cv_results['MAPE'].mean():.1%}")
+axes[0].bar(x, cv_results["MAPE"] * 100, color="#c8c8c8")
+axes[0].axhline(cv_results["MAPE"].mean() * 100, color=C_INK, lw=2, label=f"mean {cv_results['MAPE'].mean():.1%}")
 axes[0].set(xlabel="Repeat", ylabel="MAPE (%)", title="Mean error per repeat")
 axes[0].set_xticks(x)
 axes[0].legend()
-axes[1].bar(x, cv_results["Within ±5%"] * 100, color=C_BEFORE)
-axes[1].axhline(cv_results["Within ±5%"].mean() * 100, color=C_AFTER, lw=2, label=f"mean {cv_results['Within ±5%'].mean():.1%}")
+axes[1].bar(x, cv_results["Within ±5%"] * 100, color="#c8c8c8")
+axes[1].axhline(cv_results["Within ±5%"].mean() * 100, color=C_INK, lw=2, label=f"mean {cv_results['Within ±5%'].mean():.1%}")
 axes[1].set(xlabel="Repeat", ylabel="Within ±5% (%)", title="Share of projections within ±5% per repeat")
 axes[1].set_xticks(x)
-axes[1].legend()
-fig.suptitle("Chart 15 – Final model, ten repeats of fit-on-80% / test-on-20%", y=1.02)
+axes[1].set_ylim(0, 100)
+axes[1].legend(loc="upper right")
+fig.suptitle("Chart 16 – Final model, ten repeats of fit-on-80% / test-on-20%", y=1.02)
 save_chart(fig, "cv_repeats")
 
 # COMMAND ----------
