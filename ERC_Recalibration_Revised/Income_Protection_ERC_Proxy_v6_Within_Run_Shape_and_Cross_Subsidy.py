@@ -609,7 +609,7 @@ show(pd.concat([eda.groupby(c)["log_VaR"].median().rename("Median ln(1+VaR)").re
 # MAGIC ### Chart 3a – Shape of capital inside each run
 # MAGIC
 # MAGIC **Why / question:** pricing compares the proxy with the stochastic model for each `ERC_Run` and applies a multiplier to the present value of VaR, so only the relative capital inside a run matters. Does that shape (relative capital by deferred period, age, occupation class, sex, smoker status and time to expiry) differ between runs, and if so does it follow a run attribute (contract type, premium segment, benefit type, benefit period)?
-# MAGIC **Look for:** lines that move together (one shape fits all runs) versus lines that separate by colour (the shape depends on that attribute). Each run is put on a common scale: for each level we take its share of the run's PV of VaR and divide by the average share across the 32 runs, so 1.00 means the run has the average shape for that level.
+# MAGIC **Look for:** lines that move together (one shape fits all runs) versus lines that separate. There is one panel per benefit period, and the eight runs in a panel are told apart by colour (benefit type), line style (Guaranteed solid, Reviewable dashed) and marker (RP circle, NLP square); where two runs differ only in premium segment their lines lie on top of each other. Differences between panels are benefit-period effects; differences by colour or line style within a panel are benefit-type or contract-type effects. Each run is put on a common scale: for each level we take its share of the run's PV of VaR and divide by the average share across the 32 runs, so 1.00 means the run has the average shape for that level.
 # MAGIC
 # MAGIC PV of VaR here uses the same definition as the PV VaR MAPE in Section 4 (mid-year VaR discounted with `Interest Rate` along each scenario path). Term remaining is banded 1, 2–5, 6–10, 11–25 and 26–40 years. Age and term are one-to-one in this data (Section 1.4), so the age panel is also the term panel.
 
@@ -639,28 +639,49 @@ for f in SHAPE_FACTORS:
     shape_tables[f] = t
 
 ATTR_COLOURS = ["#257de0", "#f47230", "#00b894", "#6a4ce2"]
-fig, axes = plt.subplots(len(SHAPE_FACTORS), len(SHAPE_ATTRS), figsize=(18, 22), sharey="row")
+# One panel per benefit period; inside a panel every run has its own style:
+# colour = benefit type, line style = contract type, marker = premium segment.
+BT_COLOUR = {"Escalating": "#257de0", "Level": "#f47230"}
+CT_STYLE = {"Guaranteed": "-", "Reviewable": "--"}
+PS_MARKER = {"RP": "o", "NLP": "s"}
+BENEFIT_PERIODS = sorted(shape_df["Benefit Period"].astype(str).unique())
+
+
+def style_legend(ax, with_marker=True, ps_width=None):
+    for bt, colr in BT_COLOUR.items():
+        ax.plot([], [], color=colr, lw=2, label=bt)
+    for ct, ls in CT_STYLE.items():
+        ax.plot([], [], color=C_GREY, lw=1.5, ls=ls, label=ct)
+    if with_marker:
+        for ps, mk in PS_MARKER.items():
+            ax.plot([], [], color=C_GREY, lw=0, marker=mk, label=ps)
+    if ps_width:
+        for ps, w in ps_width.items():
+            ax.plot([], [], color=C_GREY, lw=w, label=ps)
+    ax.legend(fontsize=7, ncol=3)
+
+
+fig, axes = plt.subplots(len(SHAPE_FACTORS), len(BENEFIT_PERIODS), figsize=(18, 22), sharey="row")
 for i, f in enumerate(SHAPE_FACTORS):
     t = shape_tables[f]
     levels = TR_BAND_LABELS if f == "TR band" else sorted(t[f].unique(), key=lambda v: float(v) if v.replace(".", "").isdigit() else v)
-    for j, a in enumerate(SHAPE_ATTRS):
+    for j, bp in enumerate(BENEFIT_PERIODS):
         ax = axes[i, j]
-        groups = sorted(t[a].astype(str).unique())
-        for k, grp in enumerate(groups):
-            for run, r_ in t[t[a].astype(str).eq(grp)].groupby(RUN_COL):
-                r_ = r_.set_index(f).reindex(levels)
-                ax.plot(range(len(levels)), r_["Relative capital"], color=ATTR_COLOURS[k], lw=1, alpha=0.6)
-            ax.plot([], [], color=ATTR_COLOURS[k], lw=2, label=grp)
-        ax.axhline(1, color=C_GREY, lw=1, ls="--")
+        for run, r_ in t[t["Benefit Period"].astype(str).eq(bp)].groupby(RUN_COL):
+            first = r_.iloc[0]
+            r_ = r_.set_index(f).reindex(levels)
+            ax.plot(range(len(levels)), r_["Relative capital"], color=BT_COLOUR[first["Benefit Type"]],
+                    ls=CT_STYLE[first["Contract_Type"]], marker=PS_MARKER[first["Premium Segment"]], ms=4, lw=1.3, alpha=0.8)
+        ax.axhline(1, color=C_GREY, lw=1, ls=":")
         ax.set_xticks(range(len(levels)))
         ax.set_xticklabels(levels)
         if i == 0:
-            ax.set_title(f"coloured by {a}")
+            ax.set_title(f"Benefit period {bp}")
         if j == 0:
             ax.set_ylabel(f"{f}\nrelative capital")
-        if i == 0 or (j == 3 and i == 1):
-            ax.legend(fontsize=8)
-fig.suptitle("Chart 3a – Relative capital inside each run (share of run PV of VaR ÷ average share), one line per ERC_Run", y=1.0)
+style_legend(axes[0, 0])
+fig.suptitle("Chart 3a – Relative capital inside each run (share of run PV of VaR ÷ average share over the 32 runs). One panel per benefit period;\n"
+             "colour = benefit type, line style = contract type, marker = premium segment (8 runs per panel)", y=1.0)
 fig.tight_layout()
 save_chart(fig, "within_run_shape")
 
@@ -691,7 +712,85 @@ show(shape_gaps.sort_values("Gap (max/min − 1)", ascending=False).head(15).rou
 # MAGIC - **Benefit type: 9 of 17 levels above 5%.** Age 55 (term 10) is 0.828 in Escalating runs against 1.172 in Level runs, and age 25 (term 40) is 1.121 against 0.879. Occupation class also separates by benefit type (gaps of 7.2% and 9.4%). Hypothesis: escalation increases benefits along the term, so long-term policies carry relatively more capital.
 # MAGIC - **Contract type: 4 of 17 levels above 5%:** the final-year band (Guaranteed 0.912, Reviewable 1.088), the 2–5 year band (12.6%), and deferred 13 and 52 (8.4% and 10.3%). These are the Reviewable discount of Chart 4: it is smallest in the final years and for the longer deferred periods, so Reviewable capital is relatively larger there.
 # MAGIC
+# MAGIC In the chart, benefit period shows as differences between panels, benefit type as blue against orange within a panel, and contract type as dashed (Reviewable) against solid (Guaranteed): at deferred 13 and 52 the dashed lines sit above the solid ones in every panel. Lines differing only in premium segment (circle against square) lie on top of each other.
+# MAGIC
 # MAGIC Run to run, relative capital ranges from 0.555 to 1.399 for deferred 52, 0.674 to 1.324 for age 55 and 0.443 to 1.397 for the final-year band. Occupation class and smoker stay within about ±7% and ±3%. A difference in the actual shape between groups of runs does not by itself mean a separate model is needed: the pooled model has the rating factors and drivers and may reproduce these shapes already. What matters is whether the model's errors after rescaling follow an attribute (Section 7.6). Separate models by contract type, benefit type and premium segment are built and tested in Section 7.7.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 3b – Shape of capital by term remaining inside each run
+# MAGIC
+# MAGIC **Why / question:** entry age and term are one-to-one (Section 1.4), so the age row of Chart 3a only compares the three term cohorts with each other. The shape over the life of a policy, which the run multiplier does not correct, is relative capital by term remaining. Does it differ between runs, and does the difference follow a run attribute?
+# MAGIC **Look for:** within each term cohort, whether lines separate by benefit period (between rows), by benefit type (colour) or by contract type (line style). RP runs are drawn thick and NLP runs thin; where only premium segment differs, the thick and thin lines lie on top of each other. Each term cohort is treated separately, so the comparison is not mixed up with the age/term effect: for each run and term we take each year's share of that cohort's PV of VaR, divided by the average share across the 32 runs.
+
+# COMMAND ----------
+
+TERMS = sorted(shape_df["Term"].astype(int).unique())
+tr_t = shape_df.assign(Term=shape_df["Term"].astype(int), TR=shape_df["Term Remaining"].astype(int))
+tr_t = tr_t.groupby([RUN_COL] + SHAPE_ATTRS + ["Term", "TR"])["pv_row"].sum().reset_index()
+tr_t["Share"] = tr_t["pv_row"] / tr_t.groupby([RUN_COL, "Term"])["pv_row"].transform("sum")
+tr_t["Relative capital"] = tr_t["Share"] / tr_t.groupby(["Term", "TR"])["Share"].transform("mean")
+y_lo, y_hi = tr_t["Relative capital"].quantile([0.002, 0.998])
+PS_WIDTH = {"RP": 2.4, "NLP": 1.0}
+fig, axes = plt.subplots(len(BENEFIT_PERIODS), len(TERMS), figsize=(17, 3.4 * len(BENEFIT_PERIODS)), sharey=True, squeeze=False)
+for i, bp in enumerate(BENEFIT_PERIODS):
+    for j, term in enumerate(TERMS):
+        ax = axes[i, j]
+        sub = tr_t[tr_t["Benefit Period"].astype(str).eq(bp) & tr_t["Term"].eq(term)]
+        for run, r_ in sub.groupby(RUN_COL):
+            first = r_.iloc[0]
+            ax.plot(r_["TR"], r_["Relative capital"], color=BT_COLOUR[first["Benefit Type"]], ls=CT_STYLE[first["Contract_Type"]],
+                    lw=PS_WIDTH[first["Premium Segment"]], alpha=0.75)
+        ax.axhline(1, color=C_GREY, lw=1, ls=":")
+        ax.set_xlim(term + 0.5, 0.5)                    # time runs left to right: term remaining falls to 1
+        ax.set_ylim(y_lo, y_hi)
+        if i == 0:
+            ax.set_title(f"Term {term} (entry age {int(shape_df.loc[shape_df['Term'].astype(int).eq(term), 'Age'].iloc[0])})")
+        if i == len(BENEFIT_PERIODS) - 1:
+            ax.set_xlabel("Term remaining (years)")
+        if j == 0:
+            ax.set_ylabel(f"Benefit period {bp}\nrelative capital")
+style_legend(axes[0, 0], with_marker=False, ps_width=PS_WIDTH)
+fig.suptitle("Chart 3b – Relative capital by term remaining within each term cohort. One row per benefit period;\n"
+             "colour = benefit type, line style = contract type, line width = premium segment (RP thick, NLP thin)", y=1.0)
+fig.tight_layout()
+save_chart(fig, "within_run_shape_tr")
+
+tr_t["TR band"] = pd.cut(tr_t["TR"], TR_BAND_EDGES, labels=TR_BAND_LABELS).astype(str)
+tr_band = tr_t.groupby([RUN_COL] + SHAPE_ATTRS + ["Term", "TR band"])["Share"].sum().reset_index()
+tr_band["Relative capital"] = tr_band["Share"] / tr_band.groupby(["Term", "TR band"])["Share"].transform("mean")
+tr_gap_rows = []
+for a in SHAPE_ATTRS:
+    m = tr_band.groupby(["Term", "TR band", a])["Relative capital"].mean().unstack(a)
+    rng = tr_band.groupby(["Term", "TR band"])["Relative capital"].agg(["min", "max"])
+    for (term, band) in m.index:
+        row = m.loc[(term, band)]
+        tr_gap_rows.append({"Term": term, "TR band": band, "Attribute": a,
+                            "Group means": "; ".join(f"{c} {row[c]:.3f}" for c in m.columns),
+                            "Gap (max/min − 1)": row.max() / row.min() - 1,
+                            "Run range": f"{rng.loc[(term, band), 'min']:.3f}–{rng.loc[(term, band), 'max']:.3f}"})
+tr_shape_gaps = pd.DataFrame(tr_gap_rows)
+tr_shape_gaps["TR band"] = pd.Categorical(tr_shape_gaps["TR band"], TR_BAND_LABELS, ordered=True)
+tr_gap_summary = (tr_shape_gaps.assign(Above_tol=tr_shape_gaps["Gap (max/min − 1)"] > 0.05)
+                  .groupby("Attribute").agg(Cells=("TR band", "size"), Above_5pct=("Above_tol", "sum"),
+                                            Largest_gap=("Gap (max/min − 1)", "max")).reindex(SHAPE_ATTRS).reset_index())
+show(tr_gap_summary.round(3), "Term remaining shape, by term cohort: band × term cells with a gap above 5% between attribute groups")
+show(tr_shape_gaps.sort_values(["Attribute", "Term", "TR band"]).round(3), "Relative capital by term remaining band within each term cohort, by attribute group", n=60)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation.** Within a term cohort the shape over term remaining differs clearly between runs, and three of the four attributes explain much of it. The summary table counts the 12 term × band cells (3 bands for term 10, 4 for term 25, 5 for term 40) where the group averages differ by more than 5%.
+# MAGIC
+# MAGIC - **Premium segment: none of the 12 cells** (largest gap 2.4%). RP and NLP runs have the same shape over the term.
+# MAGIC - **Benefit type: 10 of 12.** Escalating runs carry relatively more of their capital late in the term, and Level runs relatively less. For term 40 the final year is 1.242 against 0.758, and 2–5 years left is 1.203 against 0.797. For term 10 the gaps are small (at most 11.8%). Hypothesis: escalation raises the benefit each year, so the sum at risk, and with it the capital, grows towards the end of the term instead of falling.
+# MAGIC - **Benefit period: 10 of 12, and the largest gaps.** NRA runs have a different shape from the STIP runs. Their relative capital rises to a peak about 10 to 15 years before expiry (1.096 at 11–25 years for term 40) and then falls steeply: the final year is 0.409 to 0.645 against 0.963 to 1.290 for the STIP runs. STIP runs carry relatively more at the end of the term, most of all STIP1 and STIP2. Hypothesis: under NRA a claim late in the term pays only until expiry, so a policy close to expiry carries little claim run-off risk. Under STIP cover the benefit period is short whatever the time left, so the late years lose less.
+# MAGIC - **Contract type: 8 of 12, all in the last 10 years.** Reviewable runs carry relatively more capital close to expiry: the final year is 1.075 to 1.103 against 0.897 to 0.925, and 2–5 years is 1.045 to 1.066. This is the Reviewable discount fading as fewer reviews remain (Chart 4).
+# MAGIC
+# MAGIC In the chart, each panel splits into two bands by colour: Escalating runs sit above Level runs in the last 10 to 15 years of the term, most clearly for terms 25 and 40. Within each colour the Reviewable runs (dashed) sit above the Guaranteed runs (solid) in the last years. The thick (RP) and thin (NLP) lines lie on top of each other.
+# MAGIC
+# MAGIC Run to run, relative capital in the final year ranges from 0.297 to 1.723 for term 40 and 0.573 to 1.441 for term 10. These final years hold only a small share of a run's PV of VaR (Section 7.6), so a large relative error there moves little capital. The bands 2–5 and 6–10 years carry more, and they also differ by benefit type and benefit period. The cross-subsidy test in Section 4.4 therefore includes term remaining bands within each term cohort as a factor.
 
 # COMMAND ----------
 
@@ -813,29 +912,31 @@ show(dp_rank.rename("Mean rank correlation with deferred period").round(3).reset
 # MAGIC %md
 # MAGIC ### Chart 4b – Does the Reviewable discount depend on the run attributes?
 # MAGIC
-# MAGIC **Why / question:** each pricing run has one premium segment, benefit type and benefit period, and its Guaranteed and Reviewable runs share the same inputs. If the discount pattern differs by one of these attributes, a single Contract_Type treatment would move capital between model points inside the Reviewable runs of that attribute. The ratio is already a within-run comparison (same pricing run, model point and year); here we draw one line per pricing run so that differences between runs are not hidden by pooling.
-# MAGIC **Look for:** lines that separate by colour by more than a few points at the same time to expiry.
+# MAGIC **Why / question:** each pricing run has one premium segment, benefit type and benefit period, and its Guaranteed and Reviewable runs share the same inputs. If the discount pattern differs by one of these attributes, a single Contract_Type treatment would move capital between model points inside the Reviewable runs of that attribute. The ratio is already a within-run comparison (same pricing run, model point and year); here we draw one line per pricing run so that differences between runs are not hidden by pooling. There is one panel per benefit period, with four pricing runs in each, told apart by colour (benefit type) and by line style and marker (premium segment).
+# MAGIC **Look for:** differences between panels (benefit period) and within a panel between colours or between solid and dashed lines, of more than a few points at the same time to expiry.
 
 # COMMAND ----------
 
 rg_attrs = ["Benefit Type", "Premium Segment", "Benefit Period"]
-fig, axes = plt.subplots(1, 3, figsize=(17, 4.3), sharey=True)
-rg_attr_tables = {}
-for ax, a in zip(axes, rg_attrs):
-    groups = sorted(rg_x[a].astype(str).unique())
-    for k, grp in enumerate(groups):
-        for run, r_ in rg_x[rg_x[a].astype(str).eq(grp)].groupby("Run"):
-            m_ = r_.groupby("TR band")["R_over_G"].median().reindex(TR_BAND_LABELS)
-            ax.plot(range(len(TR_BAND_LABELS)), m_, color=ATTR_COLOURS[k], lw=1.2, alpha=0.7)
-        ax.plot([], [], color=ATTR_COLOURS[k], lw=2, label=grp)
-    rg_attr_tables[a] = rg_x.groupby(["TR band", a])["R_over_G"].median().unstack(a).reindex(TR_BAND_LABELS)
+fig, axes = plt.subplots(1, len(BENEFIT_PERIODS), figsize=(18, 4.3), sharey=True)
+for ax, bp in zip(axes, BENEFIT_PERIODS):
+    for run, r_ in rg_x[rg_x["Benefit Period"].astype(str).eq(bp)].groupby("Run"):
+        first = r_.iloc[0]
+        m_ = r_.groupby("TR band")["R_over_G"].median().reindex(TR_BAND_LABELS)
+        ax.plot(range(len(TR_BAND_LABELS)), m_, color=BT_COLOUR[first["Benefit Type"]],
+                ls="-" if first["Premium Segment"] == "RP" else "--", marker=PS_MARKER[first["Premium Segment"]], ms=5, lw=1.6)
     ax.set_xticks(range(len(TR_BAND_LABELS)))
     ax.set_xticklabels(TR_BAND_LABELS)
-    ax.set(xlabel="Term remaining band (years)", title=f"coloured by {a}")
-    ax.legend(fontsize=8)
+    ax.set(xlabel="Term remaining band (years)", title=f"Benefit period {bp}")
+for bt, colr in BT_COLOUR.items():
+    axes[0].plot([], [], color=colr, lw=2, label=bt)
+for ps, mk in PS_MARKER.items():
+    axes[0].plot([], [], color=C_GREY, lw=1.5, ls="-" if ps == "RP" else "--", marker=mk, label=ps)
+axes[0].legend(fontsize=8)
 axes[0].set_ylabel("Median R / G within pricing run")
-fig.suptitle("Chart 4b – R/G by time to expiry, one line per pricing run", y=1.02)
+fig.suptitle("Chart 4b – R/G by time to expiry, one line per pricing run (colour = benefit type; RP solid with circles, NLP dashed with squares)", y=1.02)
 save_chart(fig, "rg_by_attribute")
+rg_attr_tables = {a: rg_x.groupby(["TR band", a])["R_over_G"].median().unstack(a).reindex(TR_BAND_LABELS) for a in rg_attrs}
 for a in rg_attrs:
     show(rg_attr_tables[a].round(3).reset_index(), f"Median R/G by term remaining band and {a}")
 
@@ -927,20 +1028,22 @@ model_view = data.assign(**{"Term Remaining": data[TERM_COL] - data[YEAR_COL] + 
 model_view["DefPeriod"] = model_view["DefPeriod"].astype(str)
 _s = model_view.sample(n=min(20000, len(model_view)), random_state=RANDOM_STATE)
 fig, ax = plt.subplots(figsize=(7.5, 5))
-sc = ax.scatter(np.log1p(_s["PV Claims"].clip(lower=0)), np.log1p(_s[TARGET_COL]), c=_s[YEAR_COL], s=4, alpha=0.35, cmap="viridis")
+year_norm = matplotlib.colors.Normalize(vmin=1, vmax=int(model_view[YEAR_COL].max()))
+ax.scatter(np.log1p(_s["PV Claims"].clip(lower=0)), np.log1p(_s[TARGET_COL]), c=_s[YEAR_COL], s=4, alpha=0.35, cmap="viridis", norm=year_norm)
 ax.set(xlabel="ln(1 + PV Claims)", ylabel="ln(1+VaR)", title="Chart 7 – ln(1+VaR) against log(PV Claims), coloured by projection year")
-fig.colorbar(sc, ax=ax, label="Projection year")
+fig.colorbar(matplotlib.cm.ScalarMappable(norm=year_norm, cmap="viridis"), ax=ax, label="Projection year")   # opaque scale, same colours as the points
 save_chart(fig, "log_var_vs_pv_claims")
 
 # COMMAND ----------
 
+tr_norm = matplotlib.colors.Normalize(vmin=1, vmax=int(model_view["Term Remaining"].max()))
 fig, axes = plt.subplots(1, 3, figsize=(16, 4.8), sharey=True)
 for ax, dp in zip(axes, sorted(model_view["DefPeriod"].astype(str).unique(), key=int)):
     d = model_view[model_view["DefPeriod"].astype(str).eq(dp)].sample(n=6000, random_state=RANDOM_STATE, replace=False) if (model_view["DefPeriod"].astype(str).eq(dp)).sum() > 6000 else model_view[model_view["DefPeriod"].astype(str).eq(dp)]
-    sc = ax.scatter(np.log1p(d["PV Commuted Claims"].clip(lower=0)), np.log1p(d[TARGET_COL]), c=d["Term Remaining"], s=4, alpha=0.4, cmap="turbo")
+    sc = ax.scatter(np.log1p(d["PV Commuted Claims"].clip(lower=0)), np.log1p(d[TARGET_COL]), c=d["Term Remaining"], s=4, alpha=0.4, cmap="turbo", norm=tr_norm)
     ax.set(xlabel="ln(1 + PV Commuted Claims)", title=f"Deferred period {dp}")
 axes[0].set_ylabel("ln(1+VaR)")
-fig.colorbar(sc, ax=list(axes), label="Term remaining (years)", fraction=0.02)
+fig.colorbar(matplotlib.cm.ScalarMappable(norm=tr_norm, cmap="turbo"), ax=list(axes), label="Term remaining (years)", fraction=0.02)
 fig.suptitle("Chart 8 – ln(1+VaR) against log(PV Commuted Claims) by deferred period, coloured by term remaining", y=1.02)
 save_chart(fig, "log_var_vs_pv_commuted")
 
@@ -1236,7 +1339,7 @@ def evaluate(name, part, make_model):
 # MAGIC
 # MAGIC **Test (i) – errors after rescaling.** The five measures of Section 4.1, recalculated on the rescaled predictions.
 # MAGIC
-# MAGIC **Test (ii) – cross-subsidy.** For each run and each level of a factor that varies inside the run (deferred period, entry age, occupation class, sex, smoker, and the term remaining band 1, 2–5, 6–10, 11–25, 26–40 years), the ratio `R = Σ rescaled predicted PV / Σ actual PV` over the rows of that level. `R = 1.03` means that level would be charged 3% more capital than the stochastic model gives it, paid for by the other levels of the run. There are 17 levels per run and 32 runs, so 544 cells.
+# MAGIC **Test (ii) – cross-subsidy.** For each run and each level of a factor that varies inside the run (deferred period, entry age, occupation class, sex, smoker, and the term remaining band 1, 2–5, 6–10, 11–25, 26–40 years), the ratio `R = Σ rescaled predicted PV / Σ actual PV` over the rows of that level. `R = 1.03` means that level would be charged 3% more capital than the stochastic model gives it, paid for by the other levels of the run. Term remaining is tested in two ways: in bands over all policies of the run, and in bands within each term cohort (`Term × TR band`, 12 levels: term 10 has 3 bands, term 25 has 4 and term 40 has 5), so that the shape over the life of a policy is tested without mixing the cohorts. There are 29 levels per run and 32 runs, so 928 cells.
 # MAGIC
 # MAGIC **Tolerance.** A cell is flagged when `|R − 1| > 5%` **and** `|R − 1|` is more than two standard errors. 5% is the cross-subsidy we would accept between groups of policyholders in the same run: it is of the same order as the error of the proxy itself, and below it a separate treatment would add complexity for little benefit. The second condition allows for small counts. Each cell holds only the scenario paths of one run at one level (24 to 72 paths per cell), and capital inside a cell is concentrated in a few model points, so a ratio a few points away from 1 can come from one or two paths. The standard error is the usual ratio-estimator error over the paths in the cell, `SE = √(Σ (p_i − R·a_i)² × n/(n−1)) / Σ a_i`, where `p_i` and `a_i` are the predicted and actual PV of path `i`'s rows in the cell. A ratio outside ±5% that is within two standard errors is reported but not flagged.
 # MAGIC
@@ -1251,8 +1354,10 @@ def evaluate(name, part, make_model):
 
 PRICING_TOL = 0.05                          # cross-subsidy tolerance per run × level cell
 N_CV_FOLDS = 5
-CROSS_FACTORS = ["DefPeriod", "Age", "OccClass", "Sex", "Smoker", "TR band"]
+CROSS_FACTORS = ["DefPeriod", "Age", "OccClass", "Sex", "Smoker", "TR band", "Term × TR band"]
 model_data["TR band"] = pd.cut(model_data["Term Remaining"], TR_BAND_EDGES, labels=TR_BAND_LABELS).astype(str)
+model_data["Term × TR band"] = "T" + model_data["Term"].astype(int).astype(str) + " " + model_data["TR band"]
+TERM_TR_LEVELS = [f"T{t} {b}" for t in sorted(model_data["Term"].astype(int).unique()) for b in TR_BAND_LABELS if b in set(model_data.loc[model_data["Term"].astype(int).eq(t), "TR band"])]
 model_data = add_row_pv(model_data, TARGET_COL, "pv_row")
 cv_folds = StratifiedKFold(N_CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
 CV_FOLD = {}
@@ -1473,8 +1578,8 @@ fig, ax = plt.subplots(figsize=(9.5, 4.8))
 ax.plot(stepwise_table["Terms"], stepwise_table["MAPE – Test A"] * 100, marker="o", lw=2, color=C_BEFORE, label="Test A – unseen model points")
 ax.plot(stepwise_table["Terms"], stepwise_table["MAPE – Test B"] * 100, marker="o", lw=2, color=C_AFTER, label="Test B – unseen pricing runs")
 e3 = [r for r in result_rows if r["Model"].startswith("E3")]
-for r_, colr in zip(e3, [C_BEFORE, C_AFTER]):
-    ax.axhline(r_["MAPE"] * 100, color=colr, ls=":", lw=1.2)
+for r_, colr, lab in zip(e3, [C_BEFORE, C_AFTER], ["Test A", "Test B"]):
+    ax.axhline(r_["MAPE"] * 100, color=colr, ls=":", lw=1.2, label=f"Best earlier-work model (E3), {lab}")
 ax.axvline(PART1_TERMS, color=C_GREY, ls="--", lw=1)
 ax.text(PART1_TERMS + 0.3, ax.get_ylim()[1] * 0.93, f"{PART1_TERMS} terms", color=C_GREY, fontsize=9)
 ax.set(xlabel="Number of stepwise terms (plus intercept)", ylabel="MAPE (%)", title="Chart 9 – Error against number of Part 1 terms (dotted = best earlier-work model E3)")
@@ -1664,7 +1769,7 @@ show(depth_table.round(4), "Part 1 + boosted trees by tree depth")
 # MAGIC ### Chart 10 – Error and number of rules by tree depth
 # MAGIC
 # MAGIC **Why / question:** one picture of the depth trade-off.
-# MAGIC **Look for:** the Test A line falling steadily while the Test B line flattens (or rises); the grey line is the number of rules to audit.
+# MAGIC **Look for:** the Test A line falling steadily while the Test B line flattens (or rises); the grey bars are the number of rules to audit.
 
 # COMMAND ----------
 
@@ -1672,19 +1777,23 @@ fig, axes = plt.subplots(1, 2, figsize=(13, 4.6))
 ax = axes[0]
 ax.plot(depth_table["Depth"], depth_table["MAPE – Test A"] * 100, marker="o", lw=2, color=C_BEFORE, label="Test A – unseen model points")
 ax.plot(depth_table["Depth"], depth_table["MAPE – Test B"] * 100, marker="o", lw=2, color=C_AFTER, label="Test B – unseen pricing runs")
-ax.axhline(p1a["MAPE"] * 100, color=C_BEFORE, ls=":", lw=1.2)
-ax.axhline(p1b["MAPE"] * 100, color=C_AFTER, ls=":", lw=1.2)
+ax.axhline(p1a["MAPE"] * 100, color=C_BEFORE, ls=":", lw=1.2, label="Part 1 alone, Test A")
+ax.axhline(p1b["MAPE"] * 100, color=C_AFTER, ls=":", lw=1.2, label="Part 1 alone, Test B")
 ax.set(xlabel="Tree depth", ylabel="MAPE (%)", title="Mean error by depth (dotted = Part 1 alone)")
-ax.legend()
+ax.set_ylim(0, None)
+ax.legend(loc="lower left")
 ax = axes[1]
 ax.plot(depth_table["Depth"], depth_table["Within ±5% – A"] * 100, marker="o", lw=2, color=C_BEFORE, label="Test A")
 ax.plot(depth_table["Depth"], depth_table["Within ±5% – B"] * 100, marker="o", lw=2, color=C_AFTER, label="Test B")
 ax.set(xlabel="Tree depth", ylabel="Projections within ±5% (%)", title="Share within ±5% by depth")
 ax2 = ax.twinx()
-ax2.bar(depth_table["Depth"], depth_table["Rules (leaves)"], width=0.5, color=C_GREY, alpha=0.25)
+bars = ax2.bar(depth_table["Depth"], depth_table["Rules (leaves)"], width=0.5, color=C_GREY, alpha=0.25, label="Rules (leaves), right axis")
 ax2.set_ylabel("Rules (leaves) in the model", color=C_GREY)
 ax2.grid(False)
-ax.legend(loc="upper left")
+h1, l1 = ax.get_legend_handles_labels()
+ax.legend(h1 + [bars], l1 + ["Rules (leaves), right axis"], loc="upper left")
+ax.set_zorder(ax2.get_zorder() + 1)
+ax.patch.set_visible(False)
 fig.suptitle("Chart 10 – Boosted-tree depth: accuracy and size", y=1.02)
 save_chart(fig, "tree_depth")
 
@@ -1994,7 +2103,7 @@ show(target_check_final.round(4), f"Final model (depth {FINAL_DEPTH}) fitted on 
 # MAGIC
 # MAGIC **Why / question:** in use each run is rescaled to the stochastic PV of VaR, so the question is whether the final model gets the shape inside each run right. This applies test (i) and test (ii) of Section 4.4 to held-out predictions from 5-fold cross-validation by policy and from Test B.
 # MAGIC
-# MAGIC **What to look for:** errors after rescaling compared with before; how many of the 544 run × level cells are outside the 5% tolerance and beyond two standard errors; and whether the flagged cells follow a run attribute or a factor level.
+# MAGIC **What to look for:** errors after rescaling compared with before; how many of the 928 run × level cells are outside the 5% tolerance and beyond two standard errors; and whether the flagged cells follow a run attribute or a factor level.
 
 # COMMAND ----------
 
@@ -2021,7 +2130,7 @@ for (held, nm), cells in cross_cells.items():
     c_ = cells.join(run_attr, on=RUN_COL)
     piv = c_.groupby(["Factor", "Level", "Benefit Period"])["Ratio"].median().unstack("Benefit Period")
     piv["Flagged cells"] = c_.groupby(["Factor", "Level"])["Breach"].sum()
-    show(piv.reindex(CROSS_FACTORS, level=0).round(3).reset_index(), f"{held}: median ratio (rescaled predicted ÷ actual PV) over runs, by benefit period", n=20)
+    show(piv.reindex(CROSS_FACTORS, level=0).round(3).reset_index(), f"{held}: median ratio (rescaled predicted ÷ actual PV) over runs, by benefit period", n=40)
     show(c_.groupby(["Contract_Type", "Premium Segment", "Benefit Type"])["Breach"].sum().rename("Flagged cells").reset_index(), f"{held}: flagged cells by run attribute")
     show(c_[c_["Breach"]].assign(Dev=(c_["Ratio"] - 1).abs()).sort_values("Dev", ascending=False).drop(columns="Dev").head(10).round(3), f"{held}: largest flagged cells")
 
@@ -2035,9 +2144,9 @@ for (held, nm), cells in cross_cells.items():
 
 # COMMAND ----------
 
-level_order = [(f, l) for f in CROSS_FACTORS for l in (TR_BAND_LABELS if f == "TR band" else sorted(model_data[f].astype(str).unique(), key=lambda v: (len(v), v)))]
+level_order = [(f, l) for f in CROSS_FACTORS for l in (TR_BAND_LABELS if f == "TR band" else TERM_TR_LEVELS if f == "Term × TR band" else sorted(model_data[f].astype(str).unique(), key=lambda v: (len(v), v)))]
 run_sorted = run_attr.sort_values(["Benefit Period", "Premium Segment", "Benefit Type", "Contract_Type"]).index
-fig, axes = plt.subplots(1, 2, figsize=(18, 10), sharey=True)
+fig, axes = plt.subplots(1, 2, figsize=(22, 10), sharey=True)
 for ax, ((held, nm), cells) in zip(axes, cross_cells.items()):
     m_ = cells.set_index([RUN_COL, "Factor", "Level"])
     grid = np.array([[m_.loc[(r_, f, l), "Ratio"] for f, l in level_order] for r_ in run_sorted])
@@ -2057,13 +2166,22 @@ save_chart(fig, "cross_subsidy_map")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Interpretation.** **Known runs (5-fold cross-validation by policy).** After each run is rescaled to its stochastic PV of VaR, the mean error per projection is 3.5% (3.2% before rescaling), with a median of 2.8% and 76.8% within ±5%. Rescaling sets the run total right but does not reduce row errors, because the multiplier (0.969 to 1.051) is driven by the large deferred-1, long-term cells. 18 of the 544 cells are flagged, the largest 9.1% too high, and the most capital charged to the wrong levels of one factor in any run is 1.1% of the run's PV of VaR (0.3% on average).
+# MAGIC **Interpretation.** **Known runs (5-fold cross-validation by policy).** After each run is rescaled to its stochastic PV of VaR, the mean error per projection is 3.5% (3.2% before rescaling), with a median of 2.8% and 76.8% within ±5%. Rescaling sets the run total right but does not reduce row errors, because the multiplier (0.969 to 1.051) is driven by the large deferred-1, long-term cells. 55 of the 928 cells are flagged. The most capital charged to the wrong levels of one factor in any run is 1.1% of the run's PV of VaR (0.4% on average).
 # MAGIC
-# MAGIC The flagged cells follow benefit period, not any attribute the model can use. Six are deferred-13 cells in STIP1 runs (median ratio 1.069, each about 5–6% of run PV). Nine are the final year in NRA and STIP1 runs (median 1.059), but these hold only 0.1–0.2% of run PV, so the money involved is small. The flagged cells are spread evenly over contract type, premium segment and benefit type (1 to 4 in each combination), and Guaranteed and Reviewable runs are equally well served (8 and 10). So on known runs the pooled model already reproduces the Reviewable shape and the shapes that differ by benefit type in Chart 3a.
+# MAGIC Most of the flagged cells hold very little capital. 37 are term × term remaining cells and 11 are term remaining bands, and 34 of these 48 are the final year of a term cohort or the final-year band, which hold 0.2% of run PV or less. The largest ratio, 1.122, is one of these. The flags that carry money are the six deferred-13 cells in STIP1 runs (median ratio 1.071, about 5% of run PV each), the 6–10 year band of one STIP1 run (1.056, 15% of run PV), age 55 in one STIP1 run (1.050, 13% of run PV) and a few 2–5 and 6–10 year cells for term 10 in STIP1, STIP2 and STIP5 runs (ratios 0.93 to 1.07, 3% to 10% of run PV).
 # MAGIC
-# MAGIC **Unseen benefit period (Test B).** This is where the proxy is weak. After rescaling, the mean error is 12.5% (9.8% before), 99 cells are flagged, and up to 3.6% of a run's PV of VaR is charged to the wrong levels of one factor (0.9% on average). The flags come in blocks by benefit period (Chart 15): NRA 42, STIP1 23, STIP5 30, STIP2 only 4. For NRA runs deferred 52 is charged 1.226 and deferred 13 1.122 of their capital; for STIP1 runs deferred 13 1.202; for STIP5 runs both are about 0.92. The final year of NRA runs is charged about 1.4 to 1.5 times its capital, but it holds only 0.1% of run PV. STIP2, the benefit period in the middle of the range, is predicted well from the others. NRA, STIP1 and STIP5 lie at or near the edges of the shapes in Chart 3a and are not. Hypothesis: the drivers do not carry enough information about the benefit period to rebuild its deferred-period shape, so the model takes something close to the shape of the benefit periods it has seen.
+# MAGIC By benefit period, STIP1 runs have 26 flagged cells, NRA 15, STIP5 9 and STIP2 5. Every combination of contract type, premium segment and benefit type has some (3 to 12 each). Reviewable runs have more than Guaranteed runs (34 against 21), but the difference is all in the final-year cells (23 against 11); in the other cells the counts are 11 and 10. So on known runs the pooled model reproduces most of the shapes in Charts 3a and 3b. What it misses is mainly the end of the term, where little capital is held.
 # MAGIC
-# MAGIC **Tolerance.** 5% per run × level cell, flagged only if also beyond two standard errors. With 24 to 72 scenario paths in every cell the standard errors are small: on known runs 0.1 to 2.4 points (median 0.6), on Test B 0.2 to 6.4 points (median 1.3), so the noise rule removes no cell on known runs and 5 of 104 on Test B. The largest standard errors are on the term-remaining bands, the final year in particular, so the rule matters most there.
+# MAGIC **Unseen benefit period (Test B).** This is where the proxy is weak. After rescaling, the mean error is 12.5% (9.8% before), 240 cells are flagged, and up to 3.6% of a run's PV of VaR is charged to the wrong levels of one factor (1.0% on average). The flags come in blocks by benefit period (Chart 15): NRA 103, STIP5 69, STIP1 43, STIP2 25. They are spread evenly over contract type, premium segment and benefit type (25 to 33 in each combination).
+# MAGIC
+# MAGIC - **NRA runs** are charged too much at deferred 52 (median 1.226) and 13 (1.122), at age 55 (1.118) and in the final year (1.36 to 1.99 by term), and too little at 6–10 and 2–5 years left for term 25 (0.789 and 0.840) and 11–25 years for term 40 (0.895). In other words the model gives NRA runs a STIP-like shape over the term, without the NRA fall-off close to expiry in Chart 3b.
+# MAGIC - **STIP1 runs** are charged too much at deferred 13 (1.202) and 52 (1.079).
+# MAGIC - **STIP5 runs** are charged too little at deferred 13 and 52 (about 0.92) and in the last 5 years of the term (0.89 to 0.93).
+# MAGIC - **STIP2**, the benefit period in the middle of the range, is predicted best.
+# MAGIC
+# MAGIC NRA, STIP1 and STIP5 lie at or near the edges of the shapes in Charts 3a and 3b. Hypothesis: the drivers do not carry enough information about the benefit period to rebuild its shape over deferred period and term remaining, so the model takes something close to the shape of the benefit periods it has seen.
+# MAGIC
+# MAGIC **Tolerance.** 5% per run × level cell, flagged only if also beyond two standard errors. With 24 to 72 scenario paths in every cell the standard errors are small: on known runs 0.1 to 8.8 points (median 0.7), on Test B 0.2 to 21.9 points (median 1.6). The noise rule removes 2 of 57 cells on known runs and 19 of 259 on Test B. The largest standard errors are in the final-year cells, so the rule matters most there.
 
 # COMMAND ----------
 
@@ -2174,15 +2292,15 @@ show(alt_ct.reset_index(), "5-fold CV: flagged cells by contract type")
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Interpretation.** Separate treatment by an attribute does **not** reduce cross-subsidy on known runs, and only one alternative improves it materially.
+# MAGIC **Interpretation.** Separate treatment by an attribute gives at most a modest gain, and only one alternative improves the tests materially.
 # MAGIC
-# MAGIC - **Separate by contract type:** 21 flagged cells on known runs against 18, and 97 against 99 on Test B. No gain. This agrees with Section 7.6: the pooled model already serves Guaranteed and Reviewable runs equally well.
-# MAGIC - **Guaranteed model + Reviewable discount** (with `ln(Term Remaining)` and the ratios): 18 and 99 flagged cells, the same as the final model, and up to 1.6% of run PV moved on known runs against 1.1%. No gain. The trees already pick up the discount through `Contract_Type` and the drivers (Section 7.4), so the explicit Term Remaining input is not needed.
-# MAGIC - **Separate by premium segment:** clearly worse on known runs (34 flagged, mean error 5.0% against 3.5%), because each model sees only half the data. This agrees with Chart 3a, where RP and NLP runs have the same shape.
-# MAGIC - **Separate by benefit type:** about the same on known runs (17 flagged) and better on Test B (80 against 99, NRA 29 against 42). But its worst cell is further out (|R − 1| 0.897 against 0.507) and the most capital moved in a run is higher (3.9% against 3.6%). A mixed result, not a clear win.
-# MAGIC - **Ratio inputs to the trees:** clearly better on known runs. Mean error after rescaling is 2.3% against 3.5%, 90.5% of projections are within ±5% against 76.8%, 8 cells are flagged against 18, the most capital moved is 0.7% of run PV against 1.1%, and the run multipliers are tighter (0.982 to 1.019). On Test B it is better overall: mean error 10.7% against 12.5%, median 5.4% against 7.9%, 71 cells flagged against 99, STIP5 0 against 30 and STIP1 16 against 23. NRA is worse (53 against 42) and the most capital moved is slightly higher (3.7% against 3.6%). Hypothesis: the ratios give the trees deferred period almost directly (Chart 4a), which fixes most of the deferred-13 and final-year errors on known runs, but they do not tell the model about an unseen long benefit period.
+# MAGIC - **Separate by contract type:** 48 flagged cells on known runs against 55, and 225 against 240 on Test B, with a mean error of 3.4% against 3.5% on known runs and 12.9% against 12.5% on Test B. On known runs the split evens out the flags between Guaranteed and Reviewable runs (25 and 23 against 21 and 34), but the most capital moved in a run is the same (1.1%) and on Test B it is higher (4.3% against 3.6%). A small gain, not enough to justify two models.
+# MAGIC - **Guaranteed model + Reviewable discount** (with `ln(Term Remaining)` and the ratios): 53 and 242 flagged cells against 55 and 240, and up to 1.6% of run PV moved on known runs against 1.1%. No gain. The trees already pick up the discount through `Contract_Type` and the drivers (Section 7.4), so the explicit Term Remaining input is not needed.
+# MAGIC - **Separate by premium segment:** clearly worse on known runs (98 flagged, mean error 5.0% against 3.5%), because each model sees only half the data. This agrees with Charts 3a and 3b, where RP and NLP runs have the same shape.
+# MAGIC - **Separate by benefit type:** a little better on both sets. On known runs 43 cells are flagged against 55 (mean error 3.4%); on Test B 196 against 240 (mean error 11.3% against 12.5%, NRA 73 against 103). But the most capital moved in a run is higher on both (1.2% against 1.1%, and 3.9% against 3.6%), and STIP1 on Test B is slightly worse (46 against 43). A mixed result, not a clear win.
+# MAGIC - **Ratio inputs to the trees:** clearly better on known runs. Mean error after rescaling is 2.3% against 3.5%, 90.5% of projections are within ±5% against 76.8%, 28 cells are flagged against 55, the most capital moved is 0.7% of run PV against 1.1%, and the run multipliers are tighter (0.982 to 1.019). All 28 flagged cells are final-year cells holding 0.2% of run PV or less; the deferred-13 and 2–10 year flags of the final model are gone. On Test B it is better overall: mean error 10.7% against 12.5%, median 5.3% against 7.9%, 162 cells flagged against 240, STIP5 1 against 69, STIP2 7 against 25 and STIP1 30 against 43. NRA is worse (124 against 103) and the most capital moved is higher (4.0% against 3.6%). Hypothesis: the ratios give the trees deferred period almost directly (Chart 4a), which fixes most of the deferred-13 and term-remaining errors on known runs, but they do not tell the model about an unseen long benefit period.
 # MAGIC
-# MAGIC **On splitting where the shape differs.** The shape inside a run does differ between runs (Chart 3a). But the model's errors after rescaling do not follow contract type, premium segment or benefit type, which are the attributes a split can use. They follow benefit period, which cannot be used and which Test B holds out. Splitting by the usable attributes therefore does not remove the cross-subsidy. The remaining weakness, unseen NRA and STIP1 shapes, can only be fixed by information that identifies the benefit period's effect; the ratios help for STIP1 and STIP5 but not NRA.
+# MAGIC **On splitting where the shape differs.** The shape inside a run does differ between runs (Charts 3a and 3b). But the model's errors after rescaling do not follow contract type, premium segment or benefit type, which are the attributes a split can use. They follow benefit period, which cannot be used and which Test B holds out. Splitting by the usable attributes therefore removes little of the cross-subsidy. The remaining weakness, unseen NRA shapes in particular, can only be fixed by information that identifies the benefit period's effect; the ratios help for STIP1, STIP2 and STIP5 but not NRA.
 # MAGIC
 # MAGIC **Decision.** The final model is unchanged in this notebook, so the two can be compared on the same tests. The ratio-input model is the one alternative that wins on both held-out sets in total. It needs only six more input columns, each the difference of two driver columns already in the calculator, so it stays reproducible in Excel with the same settings and seed. It is recommended as the next final model, subject to building and checking its Excel calculator and accepting the NRA result on Test B. Separate models by contract type, benefit type or premium segment, and the explicit Reviewable discount, are not recommended.
 
