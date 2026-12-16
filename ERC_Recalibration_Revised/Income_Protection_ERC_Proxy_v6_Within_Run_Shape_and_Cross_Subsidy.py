@@ -114,6 +114,7 @@ C_GUAR, C_REV = "#257de0", "#f47230"          # contract type: Guaranteed blue, 
 C_RP, C_NLP = "#00b894", "#6a4ce2"            # premium segment: RP teal, NLP purple
 C_ESC, C_LEV = "#c2185b", "#9a7b00"           # benefit type: Escalating crimson, Level olive
 DP_COLOURS = {"1": "#1f1f1f", "13": "#6e6e6e", "52": "#b0b0b0"}   # deferred period: dark to light grey
+BP_COLOURS = {"NRA": "#1f1f1f", "STIP1": "#e6a817", "STIP2": "#c46a00", "STIP5": "#7f3b08"}   # benefit period: NRA black, STIP light to dark brown
 # Charts that compare models or test sets use black and grey with different line styles and markers.
 C_INK, C_MID = "#1f1f1f", "#6e6e6e"
 C_GREY = "#8c8c8c"
@@ -612,7 +613,7 @@ show(pd.concat([eda.groupby(c)["log_VaR"].median().rename("Median ln(1+VaR)").re
 # MAGIC ### Chart 3a – Shape of capital inside each run
 # MAGIC
 # MAGIC **Why / question:** pricing compares the proxy with the stochastic model for each `ERC_Run` and applies a multiplier to the present value of VaR, so only the relative capital inside a run matters. Does that shape (relative capital by deferred period, age, occupation class, sex, smoker status and time to expiry) differ between runs, and if so does it follow a run attribute (contract type, premium segment, benefit type, benefit period)?
-# MAGIC **Look for:** lines that move together (one shape fits all runs) versus lines that separate. There is one panel per benefit period, and the eight runs in a panel are told apart by colour (benefit type), line style (Guaranteed solid, Reviewable dashed) and marker (RP circle, NLP square); where two runs differ only in premium segment their lines lie on top of each other. Differences between panels are benefit-period effects; differences by colour or line style within a panel are benefit-type or contract-type effects. Each run is put on a common scale: for each level we take its share of the run's PV of VaR and divide by the average share across the 32 runs, so 1.00 means the run has the average shape for that level.
+# MAGIC **Look for:** in each column, one attribute: whether its group lines lie together (one shape fits all its groups) or separate. Each line is the average relative capital over the runs in that group, so each panel has two to four lines. The spread between individual runs is in the tables below the chart. Each run is put on a common scale: for each level we take its share of the run's PV of VaR and divide by the average share across the 32 runs, so 1.00 means the run has the average shape for that level.
 # MAGIC
 # MAGIC PV of VaR here uses the same definition as the PV VaR MAPE in Section 4 (mid-year VaR discounted with `Interest Rate` along each scenario path). Term remaining is banded 1, 2–5, 6–10, 11–25 and 26–40 years. Age and term are one-to-one in this data (Section 1.4), so the age panel is also the term panel.
 
@@ -641,50 +642,44 @@ for f in SHAPE_FACTORS:
     t[f] = t[f].astype(str)
     shape_tables[f] = t
 
-ATTR_COLOURS = ["#257de0", "#f47230", "#00b894", "#6a4ce2"]
-# One panel per benefit period; inside a panel every run has its own style:
-# colour = benefit type, line style = contract type, marker = premium segment.
-BT_COLOUR = {"Escalating": C_ESC, "Level": C_LEV}
-CT_STYLE = {"Guaranteed": "-", "Reviewable": "--"}
-PS_MARKER = {"RP": "o", "NLP": "s"}
+# One attribute per panel column: each line is the average over the runs in one group of that attribute,
+# so a panel never shows more than four lines. The spread between individual runs is in the tables below.
 BENEFIT_PERIODS = sorted(shape_df["Benefit Period"].astype(str).unique())
+ATTR_ORDER = ["Benefit Period", "Benefit Type", "Contract_Type", "Premium Segment"]
+ATTR_NAMES = {"Benefit Period": "benefit period", "Benefit Type": "benefit type", "Contract_Type": "contract type", "Premium Segment": "premium segment"}
+ATTR_GROUP_COLOURS = {"Benefit Period": BP_COLOURS,
+                      "Benefit Type": {"Escalating": C_ESC, "Level": C_LEV},
+                      "Contract_Type": {"Guaranteed": C_GUAR, "Reviewable": C_REV},
+                      "Premium Segment": {"RP": C_RP, "NLP": C_NLP}}
 
 
-def style_legend(ax, with_marker=True, ps_width=None):
-    for bt, colr in BT_COLOUR.items():
-        ax.plot([], [], color=colr, lw=2, label=bt)
-    for ct, ls in CT_STYLE.items():
-        ax.plot([], [], color=C_GREY, lw=1.5, ls=ls, label=ct)
-    if with_marker:
-        for ps, mk in PS_MARKER.items():
-            ax.plot([], [], color=C_GREY, lw=0, marker=mk, label=ps)
-    if ps_width:
-        for ps, w in ps_width.items():
-            ax.plot([], [], color=C_GREY, lw=w, label=ps)
-    ax.legend(fontsize=7, ncol=3)
+def plot_group_means(ax, frame, attr, x_col, x_levels=None, marker="o"):
+    m = frame.groupby([x_col, attr])["Relative capital"].mean().unstack(attr)
+    if x_levels is not None:
+        m = m.reindex(x_levels)
+    for grp, colr in ATTR_GROUP_COLOURS[attr].items():
+        if grp in m.columns:
+            x = range(len(m)) if x_levels is not None else m.index
+            ax.plot(x, m[grp], color=colr, lw=2, marker=marker, ms=4 if marker else 0, label=grp)
+    ax.axhline(1, color=C_GREY, lw=1, ls=":")
 
 
-fig, axes = plt.subplots(len(SHAPE_FACTORS), len(BENEFIT_PERIODS), figsize=(18, 22), sharey="row")
+fig, axes = plt.subplots(len(SHAPE_FACTORS), len(ATTR_ORDER), figsize=(16, 2.9 * len(SHAPE_FACTORS)), sharey="row")
 for i, f in enumerate(SHAPE_FACTORS):
     t = shape_tables[f]
     levels = TR_BAND_LABELS if f == "TR band" else sorted(t[f].unique(), key=lambda v: float(v) if v.replace(".", "").isdigit() else v)
-    for j, bp in enumerate(BENEFIT_PERIODS):
+    for j, a in enumerate(ATTR_ORDER):
         ax = axes[i, j]
-        for run, r_ in t[t["Benefit Period"].astype(str).eq(bp)].groupby(RUN_COL):
-            first = r_.iloc[0]
-            r_ = r_.set_index(f).reindex(levels)
-            ax.plot(range(len(levels)), r_["Relative capital"], color=BT_COLOUR[first["Benefit Type"]],
-                    ls=CT_STYLE[first["Contract_Type"]], marker=PS_MARKER[first["Premium Segment"]], ms=4, lw=1.3, alpha=0.8)
-        ax.axhline(1, color=C_GREY, lw=1, ls=":")
+        plot_group_means(ax, t.assign(**{a: t[a].astype(str)}), a, f, levels)
         ax.set_xticks(range(len(levels)))
         ax.set_xticklabels(levels)
         if i == 0:
-            ax.set_title(f"Benefit period {bp}")
+            ax.set_title(f"By {ATTR_NAMES[a]}")
+            ax.legend(fontsize=8)
         if j == 0:
             ax.set_ylabel(f"{f}\nrelative capital")
-style_legend(axes[0, 0])
-fig.suptitle("Chart 3a – Relative capital inside each run (share of run PV of VaR ÷ average share over the 32 runs). One panel per benefit period;\n"
-             "colour = benefit type, line style = contract type, marker = premium segment (8 runs per panel)", y=1.0)
+fig.suptitle("Chart 3a – Relative capital inside each run (share of run PV of VaR ÷ average share over the 32 runs).\n"
+             "Each line is the average over the runs in one group; one attribute per column", y=1.0)
 fig.tight_layout()
 save_chart(fig, "within_run_shape")
 
@@ -715,7 +710,7 @@ show(shape_gaps.sort_values("Gap (max/min − 1)", ascending=False).head(15).rou
 # MAGIC - **Benefit type: 9 of 17 levels above 5%.** Age 55 (term 10) is 0.828 in Escalating runs against 1.172 in Level runs, and age 25 (term 40) is 1.121 against 0.879. Occupation class also separates by benefit type (gaps of 7.2% and 9.4%). Hypothesis: escalation increases benefits along the term, so long-term policies carry relatively more capital.
 # MAGIC - **Contract type: 4 of 17 levels above 5%:** the final-year band (Guaranteed 0.912, Reviewable 1.088), the 2–5 year band (12.6%), and deferred 13 and 52 (8.4% and 10.3%). These are the Reviewable discount of Chart 4: it is smallest in the final years and for the longer deferred periods, so Reviewable capital is relatively larger there.
 # MAGIC
-# MAGIC In the chart, benefit period shows as differences between panels, benefit type as crimson (Escalating) against olive (Level) within a panel, and contract type as dashed (Reviewable) against solid (Guaranteed): at deferred 13 and 52 the dashed lines sit above the solid ones in every panel. Lines differing only in premium segment (circle against square) lie on top of each other.
+# MAGIC In the chart, each column shows one attribute and each line is the average over the runs in one group. The benefit period column has the largest differences, the benefit type column shows the age and occupation class gaps, and in the contract type column the Reviewable line sits above the Guaranteed line at deferred 13 and 52 and in the final-year band. The premium segment lines lie on top of each other in every row. The averages do not show how the attributes combine within a run; the spread between individual runs is given below and in the tables.
 # MAGIC
 # MAGIC Run to run, relative capital ranges from 0.555 to 1.399 for deferred 52, 0.674 to 1.324 for age 55 and 0.443 to 1.397 for the final-year band. Occupation class and smoker stay within about ±7% and ±3%. A difference in the actual shape between groups of runs does not by itself mean a separate model is needed: the pooled model has the rating factors and drivers and may reproduce these shapes already. What matters is whether the model's errors after rescaling follow an attribute (Section 7.6). Separate models by contract type, benefit type and premium segment are built and tested in Section 7.7.
 
@@ -725,7 +720,7 @@ show(shape_gaps.sort_values("Gap (max/min − 1)", ascending=False).head(15).rou
 # MAGIC ### Chart 3b – Shape of capital by term remaining inside each run
 # MAGIC
 # MAGIC **Why / question:** entry age and term are one-to-one (Section 1.4), so the age row of Chart 3a only compares the three term cohorts with each other. The shape over the life of a policy, which the run multiplier does not correct, is relative capital by term remaining. Does it differ between runs, and does the difference follow a run attribute?
-# MAGIC **Look for:** within each term cohort, whether lines separate by benefit period (between rows), by benefit type (colour) or by contract type (line style). RP runs are drawn thick and NLP runs thin; where only premium segment differs, the thick and thin lines lie on top of each other. Each term cohort is treated separately, so the comparison is not mixed up with the age/term effect: for each run and term we take each year's share of that cohort's PV of VaR, divided by the average share across the 32 runs.
+# MAGIC **Look for:** in each row, one attribute: whether its group lines lie together or separate as term remaining falls. Each line is the average over the runs in that group. Each term cohort is treated separately, so the comparison is not mixed up with the age/term effect: for each run and term we take each year's share of that cohort's PV of VaR, divided by the average share across the 32 runs.
 
 # COMMAND ----------
 
@@ -735,28 +730,23 @@ tr_t = tr_t.groupby([RUN_COL] + SHAPE_ATTRS + ["Term", "TR"])["pv_row"].sum().re
 tr_t["Share"] = tr_t["pv_row"] / tr_t.groupby([RUN_COL, "Term"])["pv_row"].transform("sum")
 tr_t["Relative capital"] = tr_t["Share"] / tr_t.groupby(["Term", "TR"])["Share"].transform("mean")
 y_lo, y_hi = tr_t["Relative capital"].quantile([0.002, 0.998])
-PS_WIDTH = {"RP": 2.4, "NLP": 1.0}
-fig, axes = plt.subplots(len(BENEFIT_PERIODS), len(TERMS), figsize=(17, 3.4 * len(BENEFIT_PERIODS)), sharey=True, squeeze=False)
-for i, bp in enumerate(BENEFIT_PERIODS):
+fig, axes = plt.subplots(len(ATTR_ORDER), len(TERMS), figsize=(16, 3.3 * len(ATTR_ORDER)), sharey=True, squeeze=False)
+for i, a in enumerate(ATTR_ORDER):
     for j, term in enumerate(TERMS):
         ax = axes[i, j]
-        sub = tr_t[tr_t["Benefit Period"].astype(str).eq(bp) & tr_t["Term"].eq(term)]
-        for run, r_ in sub.groupby(RUN_COL):
-            first = r_.iloc[0]
-            ax.plot(r_["TR"], r_["Relative capital"], color=BT_COLOUR[first["Benefit Type"]], ls=CT_STYLE[first["Contract_Type"]],
-                    lw=PS_WIDTH[first["Premium Segment"]], alpha=0.75)
-        ax.axhline(1, color=C_GREY, lw=1, ls=":")
+        sub = tr_t[tr_t["Term"].eq(term)]
+        plot_group_means(ax, sub.assign(**{a: sub[a].astype(str)}), a, "TR", marker=None)
         ax.set_xlim(term + 0.5, 0.5)                    # time runs left to right: term remaining falls to 1
         ax.set_ylim(y_lo, y_hi)
         if i == 0:
             ax.set_title(f"Term {term} (entry age {int(shape_df.loc[shape_df['Term'].astype(int).eq(term), 'Age'].iloc[0])})")
-        if i == len(BENEFIT_PERIODS) - 1:
+        if i == len(ATTR_ORDER) - 1:
             ax.set_xlabel("Term remaining (years)")
         if j == 0:
-            ax.set_ylabel(f"Benefit period {bp}\nrelative capital")
-style_legend(axes[0, 0], with_marker=False, ps_width=PS_WIDTH)
-fig.suptitle("Chart 3b – Relative capital by term remaining within each term cohort. One row per benefit period;\n"
-             "colour = benefit type, line style = contract type, line width = premium segment (RP thick, NLP thin)", y=1.0)
+            ax.set_ylabel(f"By {ATTR_NAMES[a]}\nrelative capital")
+            ax.legend(fontsize=8, loc="upper left")
+fig.suptitle("Chart 3b – Relative capital by term remaining within each term cohort.\n"
+             "Each line is the average over the runs in one group; one attribute per row", y=1.0)
 fig.tight_layout()
 save_chart(fig, "within_run_shape_tr")
 
@@ -791,7 +781,7 @@ show(tr_shape_gaps.sort_values(["Attribute", "Term", "TR band"]).round(3), "Rela
 # MAGIC - **Benefit period: 10 of 12, and the largest gaps.** NRA runs have a different shape from the STIP runs. Their relative capital rises to a peak about 10 to 15 years before expiry (1.096 at 11–25 years for term 40) and then falls steeply: the final year is 0.409 to 0.645 against 0.963 to 1.290 for the STIP runs. STIP runs carry relatively more at the end of the term, most of all STIP1 and STIP2. Hypothesis: under NRA a claim late in the term pays only until expiry, so a policy close to expiry carries little claim run-off risk. Under STIP cover the benefit period is short whatever the time left, so the late years lose less.
 # MAGIC - **Contract type: 8 of 12, all in the last 10 years.** Reviewable runs carry relatively more capital close to expiry: the final year is 1.075 to 1.103 against 0.897 to 0.925, and 2–5 years is 1.045 to 1.066. This is the Reviewable discount fading as fewer reviews remain (Chart 4).
 # MAGIC
-# MAGIC In the chart, each panel splits into two bands by colour: Escalating runs sit above Level runs in the last 10 to 15 years of the term, most clearly for terms 25 and 40. Within each colour the Reviewable runs (dashed) sit above the Guaranteed runs (solid) in the last years. The thick (RP) and thin (NLP) lines lie on top of each other.
+# MAGIC In the chart, each row shows one attribute and each line is the average over the runs in one group. In the benefit period row the NRA line falls steeply in the last 5 years while the STIP1 and STIP2 lines rise. In the benefit type row the Escalating line rises steadily towards expiry and the Level line falls, and the gap widens with the term. In the contract type row the Reviewable line moves above the Guaranteed line in the last years. In the premium segment row the RP and NLP lines lie on top of each other.
 # MAGIC
 # MAGIC Run to run, relative capital in the final year ranges from 0.297 to 1.723 for term 40 and 0.573 to 1.441 for term 10. These final years hold only a small share of a run's PV of VaR (Section 7.6), so a large relative error there moves little capital. The bands 2–5 and 6–10 years carry more, and they also differ by benefit type and benefit period. The cross-subsidy test in Section 4.4 therefore includes term remaining bands within each term cohort as a factor.
 
@@ -915,42 +905,43 @@ show(dp_rank.rename("Mean rank correlation with deferred period").round(3).reset
 # MAGIC %md
 # MAGIC ### Chart 4b – Does the Reviewable discount depend on the run attributes?
 # MAGIC
-# MAGIC **Why / question:** each pricing run has one premium segment, benefit type and benefit period, and its Guaranteed and Reviewable runs share the same inputs. If the discount pattern differs by one of these attributes, a single Contract_Type treatment would move capital between model points inside the Reviewable runs of that attribute. The ratio is already a within-run comparison (same pricing run, model point and year); here we draw one line per pricing run so that differences between runs are not hidden by pooling. There is one panel per benefit period, with four pricing runs in each, told apart by colour (benefit type) and by line style and marker (premium segment).
-# MAGIC **Look for:** differences between panels (benefit period) and within a panel between colours or between solid and dashed lines, of more than a few points at the same time to expiry.
+# MAGIC **Why / question:** each pricing run has one premium segment, benefit type and benefit period, and its Guaranteed and Reviewable runs share the same inputs. If the discount pattern differs by one of these attributes, a single Contract_Type treatment would move capital between model points inside the Reviewable runs of that attribute. The ratio is already a within-run comparison (same pricing run, model point and year); here each panel shows one attribute, with the median ratio for each of its groups. The last panel splits premium segment by NRA against the STIP benefit periods, to see whether the two attributes act together. The spread of the run medians in each group is in the table below.
+# MAGIC **Look for:** lines in a panel that separate by more than a few points at the same time to expiry.
 
 # COMMAND ----------
 
 rg_attrs = ["Benefit Type", "Premium Segment", "Benefit Period"]
-fig, axes = plt.subplots(1, len(BENEFIT_PERIODS), figsize=(18, 4.3), sharey=True)
-for ax, bp in zip(axes, BENEFIT_PERIODS):
-    for run, r_ in rg_x[rg_x["Benefit Period"].astype(str).eq(bp)].groupby("Run"):
-        first = r_.iloc[0]
-        m_ = r_.groupby("TR band")["R_over_G"].median().reindex(TR_BAND_LABELS)
-        ax.plot(range(len(TR_BAND_LABELS)), m_, color=BT_COLOUR[first["Benefit Type"]],
-                ls="-" if first["Premium Segment"] == "RP" else "--", marker=PS_MARKER[first["Premium Segment"]], ms=5, lw=1.6)
+rg_x["PS × BP"] = rg_x["Premium Segment"].astype(str) + ", " + np.where(rg_x["Benefit Period"].astype(str).eq("NRA"), "NRA", "STIP")
+PSBP_STYLE = {"RP, STIP": (C_RP, "-"), "RP, NRA": (C_RP, "--"), "NLP, STIP": (C_NLP, "-"), "NLP, NRA": (C_NLP, "--")}
+panels = [("Benefit Type", ATTR_GROUP_COLOURS["Benefit Type"], None), ("Premium Segment", ATTR_GROUP_COLOURS["Premium Segment"], None),
+          ("Benefit Period", ATTR_GROUP_COLOURS["Benefit Period"], None), ("PS × BP", {k: v[0] for k, v in PSBP_STYLE.items()}, PSBP_STYLE)]
+fig, axes = plt.subplots(1, len(panels), figsize=(18, 4.3), sharey=True)
+for ax, (a, colours, styles) in zip(axes, panels):
+    m_ = rg_x.assign(**{a: rg_x[a].astype(str)}).groupby(["TR band", a])["R_over_G"].median().unstack(a).reindex(TR_BAND_LABELS)
+    for grp, colr in colours.items():
+        ax.plot(range(len(TR_BAND_LABELS)), m_[grp], color=colr, ls=styles[grp][1] if styles else "-", marker="o", ms=4, lw=2, label=grp)
     ax.set_xticks(range(len(TR_BAND_LABELS)))
     ax.set_xticklabels(TR_BAND_LABELS)
-    ax.set(xlabel="Term remaining band (years)", title=f"Benefit period {bp}")
-for bt, colr in BT_COLOUR.items():
-    axes[0].plot([], [], color=colr, lw=2, label=bt)
-for ps, mk in PS_MARKER.items():
-    axes[0].plot([], [], color=C_GREY, lw=1.5, ls="-" if ps == "RP" else "--", marker=mk, label=ps)
-axes[0].legend(fontsize=8)
-axes[0].set_ylabel("Median R / G within pricing run")
-fig.suptitle("Chart 4b – R/G by time to expiry, one line per pricing run (colour = benefit type; RP solid with circles, NLP dashed with squares)", y=1.02)
+    ax.set(xlabel="Term remaining band (years)",
+           title="Premium segment and benefit period together" if a == "PS × BP" else f"By {ATTR_NAMES[a]}")
+    ax.legend(fontsize=8)
+axes[0].set_ylabel("Median R / G")
+fig.suptitle("Chart 4b – Reviewable / Guaranteed capital by time to expiry, by run attribute (median over rows in each group)", y=1.02)
 save_chart(fig, "rg_by_attribute")
-rg_attr_tables = {a: rg_x.groupby(["TR band", a])["R_over_G"].median().unstack(a).reindex(TR_BAND_LABELS) for a in rg_attrs}
-for a in rg_attrs:
+rg_attr_tables = {a: rg_x.groupby(["TR band", a])["R_over_G"].median().unstack(a).reindex(TR_BAND_LABELS) for a in rg_attrs + ["PS × BP"]}
+for a in rg_attrs + ["PS × BP"]:
     show(rg_attr_tables[a].round(3).reset_index(), f"Median R/G by term remaining band and {a}")
+rg_run = rg_x.groupby(["PS × BP", "Run", "TR band"])["R_over_G"].median().unstack("TR band")[TR_BAND_LABELS]
+show(rg_run.groupby("PS × BP").agg(["min", "max"]).round(3).reset_index(), "Spread of the run medians within each premium segment × benefit period group")
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC **Interpretation.** **Benefit type has no effect on the discount.** The medians differ by at most 0.4 points in any band (for example 0.898 against 0.902 at 11–25 years), and the Escalating and Level lines are mixed together.
+# MAGIC **Interpretation.** **Benefit type has no effect on the discount.** The medians differ by at most 0.4 points in any band (for example 0.898 against 0.902 at 11–25 years), and the Escalating and Level lines lie on top of each other.
 # MAGIC
 # MAGIC **Premium segment and benefit period work together, and the pooled medians hide this.** Pooled, RP and NLP are equal up to 10 years (0.981 against 0.978 at 2–5, 0.936 against 0.941 at 6–10). Beyond 10 years RP has the larger discount: 0.883 against 0.912 at 11–25 years and 0.882 against 0.915 at 26–40, about 3 points. So the gap opens beyond about 10 years, not 5. Pooled, NRA has a smaller discount than the STIP periods from 2–5 years on: 0.985 against 0.976–0.980, 0.956 against 0.917–0.942 at 6–10, and 0.920 against 0.888–0.893 at 26–40.
 # MAGIC
-# MAGIC The run lines show this is one effect, not two. The six RP runs with a STIP benefit period drop to 0.868–0.885 beyond 10 years. The two RP NRA runs stay with the NLP runs (0.908–0.924), and the eight NLP runs are close together (0.905–0.927), with NLP NRA only 1 to 2 points above NLP STIP. The extra discount is a feature of **RP with a limited benefit period**. Hypothesis: under risk premiums the premium rises with age, so a review late in the term acts on a larger premium and gives more room to respond. Under NRA cover, long claim durations and waiver of premium while in claim may leave less of the capital open to repricing at review (to be confirmed with the pricing team).
+# MAGIC The last panel, which splits premium segment by NRA against STIP, shows this is one effect, not two. RP runs with a STIP benefit period drop to a median of 0.874 at 11–25 years and 0.875 at 26–40 (run medians 0.868–0.885). RP NRA runs stay with the NLP runs (run medians 0.908–0.924), and the NLP runs are close together (0.905–0.927), with NLP NRA only 1 to 2 points above NLP STIP. The extra discount is a feature of **RP with a limited benefit period**. Hypothesis: under risk premiums the premium rises with age, so a review late in the term acts on a larger premium and gives more room to respond. Under NRA cover, long claim durations and waiver of premium while in claim may leave less of the capital open to repricing at review (to be confirmed with the pricing team).
 # MAGIC
 # MAGIC **Deferred period** remains the clearest separator (Chart 4: 0.833 against 0.907 and 0.921 at 15–20 years).
 # MAGIC
