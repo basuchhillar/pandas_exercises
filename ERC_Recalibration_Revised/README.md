@@ -113,3 +113,13 @@ The target is `ln(1+VaR)` (Section 3.0 explains why not VaR or `ln(VaR)`). Test 
 | Test B – unseen pricing runs (a benefit period held out) | 17.8% | 16.6% | 9.8% |
 
 The Excel calculator (192 rows, live nested `IF` per tree) reproduces Python to about 1e-14 under LibreOffice recalculation. Executed outputs stay local in the git-ignored `reference_run/`.
+
+# v6 – shape inside each run, rescaled errors and cross-subsidy
+
+`Income_Protection_ERC_Proxy_v6_Within_Run_Shape_and_Cross_Subsidy.py` (and output-free `.ipynb`) keeps the v5 final model unchanged (Part 1 + trees, depth 6, same settings and seed) and adds the tests that match how the proxy is used: a multiplier per `ERC_Run` on the PV of VaR is set outside the model, so only the shape inside a run matters. Outputs go to `outputs_v6_within_run_shape/`.
+
+- Section 1.4: each `ERC_Run` is one combination of contract type, premium segment, benefit type and benefit period; the same 72-model-point grid in every run; entry age and term are one-to-one.
+- Section 2: deferred period explains the two humps (Chart 1); Chart 3a shows relative capital inside each run, one line per run, coloured by run attribute; Charts 4a and 4b test proxies for deferred period in the Reviewable discount and the discount by run attribute.
+- Section 4.4: test (i) errors after rescaling each run to its PV of VaR; test (ii) cross-subsidy ratio by run and by each within-run factor level. Tolerance 5% per run × level cell, flagged only if also beyond 2 standard errors. Held-out data only: 5-fold CV by policy and Test B.
+- Section 7.6: final model 18 of 544 cells flagged on known runs (at most 1.1% of a run's PV of VaR moved), 99 on Test B (at most 3.6%), in blocks by benefit period.
+- Section 7.7: alternatives built beside the final model. Separate models by contract type, benefit type or premium segment, and a Guaranteed model + Reviewable discount, give no clear gain. Adding six scale-free driver ratios to the tree inputs cuts flagged cells to 8 and 71 and is recommended as the next final model, subject to its Excel calculator.
