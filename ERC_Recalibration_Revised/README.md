@@ -123,3 +123,18 @@ The Excel calculator (192 rows, live nested `IF` per tree) reproduces Python to 
 - Section 4.4: test (i) errors after rescaling each run to its PV of VaR; test (ii) cross-subsidy ratio by run and by each within-run factor level, including term remaining bands within each term cohort (29 levels × 32 runs = 928 cells). Tolerance 5% per run × level cell, flagged only if also beyond 2 standard errors. Held-out data only: 5-fold CV by policy and Test B.
 - Section 7.6: final model 55 of 928 cells flagged on known runs (at most 1.1% of a run's PV of VaR moved; most are final-year cells with little capital), 240 on Test B (at most 3.6%), in blocks by benefit period.
 - Section 7.7: alternatives built beside the final model. Separate models by contract type, benefit type or premium segment, and a Guaranteed model + Reviewable discount, give no clear gain. Adding six scale-free driver ratios to the tree inputs cuts flagged cells to 28 and 162 (NRA worse on Test B) and is recommended as the next final model, subject to its Excel calculator.
+
+# v7 – split into exploratory analysis and model training
+
+The v6 notebook is split into two notebooks. v6 is kept unchanged.
+
+- `IP_ERC_Proxy_v7_1_Exploratory_Analysis` (.py / .ipynb)
+  - Data checks; level of capital and its drivers (Charts 1–3).
+  - Shape of each rating factor inside a run: VaR per unit of benefit by term remaining, all levels on one chart (Charts 4.1–4.5).
+  - Guaranteed against Reviewable (Charts 5–6), RP against NLP (Chart 7), check against the earlier work (Charts 8–9), summary.
+  - Removed from v6: Charts 3a, 3b, 4a and 6, and the relativity spread-over-runs table.
+  - Run time: under a minute. Outputs go to `outputs_v7_exploratory_analysis`.
+- `IP_ERC_Proxy_v7_2_Model_Training` (.py / .ipynb)
+  - Starts from the choice of `ln(1 + VaR)`, then inputs, tests, Part 1, Part 2, results, pricing tests, alternatives, Excel replication and the repeated 80/20 check.
+  - Same model, settings and seed as v6. Outputs go to `outputs_v7_model_training`.
+  - Not yet run in this form; its commentary quotes the v6 results, which use the same code.
