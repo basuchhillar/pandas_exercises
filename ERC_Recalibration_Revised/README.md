@@ -138,3 +138,13 @@ The v6 notebook is split into two notebooks. v6 is kept unchanged.
   - Starts from the choice of `ln(1 + VaR)`, then inputs, tests, Part 1, Part 2, results, pricing tests, alternatives, Excel replication and the repeated 80/20 check.
   - Same model, settings and seed as v6. Outputs go to `outputs_v7_model_training`.
   - Not yet run in this form; its commentary quotes the v6 results, which use the same code.
+
+# v8 – model training: regression with at most 12 coefficients
+
+`IP_ERC_Proxy_v8_Model_Training` (.py / .ipynb). v7 is kept unchanged.
+
+- Tests on unseen model points only: whole model points held out in all 32 runs (5 folds, 5 repeats).
+- Three measures: PV-weighted row error (headline), PV of VaR per scenario path, and row error by duration band (years 1–5, 6–10, 11–25, 26–40).
+- Model 1 (numeric only) and Model 2 (numeric plus RP/NLP, NRA against non-NRA, term remaining and their products), each built term by term up to 12 coefficients. A coefficient must gain at least 0.25 points on the headline measure; terms with unstable signs are dropped.
+- Benchmarks: the earlier E3 formula and, for reference only, the v6 formula plus trees.
+- No Excel calculator in this version. Run time: a few minutes.
