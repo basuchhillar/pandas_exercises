@@ -148,3 +148,14 @@ The v6 notebook is split into two notebooks. v6 is kept unchanged.
 - Model 1 (numeric only) and Model 2 (numeric plus RP/NLP, NRA against non-NRA, term remaining and their products), each built term by term up to 12 coefficients. A coefficient must gain at least 0.25 points on the headline measure; terms with unstable signs are dropped.
 - Benchmarks: the earlier E3 formula and, for reference only, the v6 formula plus trees.
 - No Excel calculator in this version. Run time: a few minutes.
+
+# v9 – model training: regression, no trees, no fixed coefficient cap
+
+`IP_ERC_Proxy_v9_Model_Training` (.py / .ipynb). v8 is kept unchanged.
+
+- Same tests as v8: unseen model points only, three measures.
+- Model 1: numeric fields and their products. Model 2: adds product flags (RP/NLP, NRA, Guaranteed/Reviewable, Escalating/Level, sex, smoker, occupation, entry age), term remaining, and their products with each other and with the cashflow fields (160 candidates).
+- Terms added one at a time up to a 40-coefficient search limit. Stop when two coefficients in a row each gain less than 0.25 points.
+- Then a sign check (same sign in at least 23 of 25 refits) and a backward check (each term must be worth at least 0.05 points on unseen model points).
+- A drop-input test shows what each categorical input is worth in Model 2.
+- Benchmark: the earlier E3 formula. No decision trees anywhere. No Excel calculator. Run time: about 5 to 10 minutes.
