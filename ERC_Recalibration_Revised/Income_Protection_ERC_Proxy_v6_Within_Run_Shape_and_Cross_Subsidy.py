@@ -790,11 +790,11 @@ show(tr_shape_gaps.sort_values(["Attribute", "Term", "TR band"]).round(3), "Rela
 # MAGIC %md
 # MAGIC ### Chart 3c – Each rating factor over the remaining term, run by run
 # MAGIC
-# MAGIC **Why / question:** Charts 3a and 3b average over groups of runs. Here every run is drawn, and each rating factor is followed over the remaining term, so we can see directly where one run's shape departs from the others. For each run, level and year of term remaining we take the capital per unit of benefit amount (Σ PV of VaR ÷ Σ BenefitAmount over the model points at that term remaining) and divide it by the same figure for the base level (deferred period 1, age 25, occupation class 1, female, non-smoker). This is the factor's relativity at that point in the term.
+# MAGIC **Why / question:** Charts 3a and 3b average over groups of runs. Here we follow each rating factor over the remaining term, with all its levels on one chart, so we can see directly where its shape differs between runs. The measure is VaR per unit of benefit: for each level and year of term remaining, Σ VaR ÷ Σ BenefitAmount over the model points in force at that term remaining.
 # MAGIC
 # MAGIC We divide by benefit amount because the amounts are not set the same way in every run (table below): they depend on age and occupation class, and the scale differs by benefit type and between NRA and the STIP periods. Without this, part of what looks like a different risk shape would only be a different benefit amount. Charts 3a and 3b include the benefit amounts, because pricing allocates capital, not capital per unit of benefit.
 # MAGIC
-# MAGIC **Look for:** there is one figure per factor level, with one panel per benefit period (rows) and benefit type (columns), so each panel holds the four runs of that combination. Colour is contract type (Guaranteed blue, Reviewable orange) and line style is premium segment (RP solid, NLP dashed). The dotted grey line is the median of the 32 runs at each term remaining. A panel whose lines leave the grey line shows a shape that differs for that benefit period and benefit type; lines of different colour that separate show a contract-type effect. Entry age and term are one-to-one, so the age relativities exist only where both ages are still in force (age 40 for the last 25 years, age 55 for the last 10). The steps at 25 and 10 years remaining are where the term-25 and term-10 policies join the comparison; the mix of policies is the same in every run, so the steps do not affect comparisons between runs.
+# MAGIC **Look for:** there is one figure per factor. Rows are benefit period; columns are benefit type and contract type, so each panel is one pair of runs (RP and NLP, added together, because their shapes are the same in Charts 3a and 3b). Each line is one level of the factor, base level in black. The vertical axis is on a log scale, so the vertical gap between two lines is their ratio: where the gap stays the same along the term the factor's relativity is constant; where it widens or narrows the relativity changes. Compare the gaps across panels to see which run attributes change the shape. Entry age and term are one-to-one, so age 40 appears only in the last 25 years and age 55 in the last 10. The steps at 25 and 10 years remaining are where the term-25 and term-10 policies join; the mix of policies is the same in every run, so the steps do not affect comparisons between panels.
 
 # COMMAND ----------
 
@@ -811,44 +811,46 @@ for a in sorted(data["Age"].astype(int).unique())[1:]:
 show(ba_rel[[c for c in ba_rel.columns if "÷" in c]].round(3).reset_index(), "Benefit amount relativities built into the model points")
 
 REL_FACTORS = {"DefPeriod": "1", "Age": "25", "OccClass": "1", "Sex": "F", "Smoker": "N"}
+LEVEL_COLOURS = ["#1f1f1f", "#2b8cbe", "#e6550d"]              # base level black, then blue and orange-red
 rel_df = shape_df.assign(TR=shape_df["Term Remaining"].astype(int), BA=shape_df["BenefitAmount"])
 for f in REL_FACTORS:
     rel_df[f] = rel_df[f].astype(str)
-BT_ORDER = ["Escalating", "Level"]
+BT_ORDER, CT_ORDER = ["Escalating", "Level"], ["Guaranteed", "Reviewable"]
+for k_, (f, base) in enumerate(REL_FACTORS.items(), start=1):
+    levels = sorted(rel_df[f].unique(), key=lambda v: (v != base, float(v) if v.replace(".", "").isdigit() else v))
+    g = rel_df.groupby(["Benefit Period", "Benefit Type", "Contract_Type", f, "TR"], observed=True)[[TARGET_COL, "BA"]].sum()
+    unit = (g[TARGET_COL] / g["BA"]).rename("per_unit").reset_index()
+    fig, axes = plt.subplots(len(BENEFIT_PERIODS), len(BT_ORDER) * len(CT_ORDER), figsize=(17, 2.7 * len(BENEFIT_PERIODS)),
+                             sharex=True, sharey=True, squeeze=False)
+    for i, bp in enumerate(BENEFIT_PERIODS):
+        for j, (bt, ct) in enumerate([(b_, c_) for b_ in BT_ORDER for c_ in CT_ORDER]):
+            ax = axes[i, j]
+            panel = unit[unit["Benefit Period"].astype(str).eq(bp) & unit["Benefit Type"].astype(str).eq(bt) & unit["Contract_Type"].astype(str).eq(ct)]
+            for lev, colr in zip(levels, LEVEL_COLOURS):
+                d = panel[panel[f].eq(lev)].sort_values("TR")
+                ax.plot(d["TR"], d["per_unit"], color=colr, lw=2, label=f"{f} {lev}")
+            ax.set_yscale("log")
+            ax.set_xlim(int(unit["TR"].max()) + 0.5, 0.5)
+            if i == 0:
+                ax.set_title(f"{bt}, {ct}")
+            if j == 0:
+                ax.set_ylabel(f"{bp}\nVaR per unit of benefit")
+            if i == len(BENEFIT_PERIODS) - 1:
+                ax.set_xlabel("Term remaining (years)")
+    axes[0, 0].legend(fontsize=8)
+    fig.suptitle(f"Chart 3c.{k_} – {f}: VaR per unit of benefit by term remaining (log scale), all levels on one chart\n"
+                 "rows = benefit period, columns = benefit type and contract type; RP and NLP runs added together", y=1.0)
+    fig.tight_layout()
+    save_chart(fig, f"per_unit_{f}")
+
+# Relativities behind the charts: VaR per unit of benefit of each level ÷ the base level, run by run
 rel_tables = {}
-chart_no = 0
 for f, base in REL_FACTORS.items():
-    g = rel_df.groupby([RUN_COL] + SHAPE_ATTRS + [f, "TR"])[["pv_row", "BA"]].sum()
-    per_unit = (g["pv_row"] / g["BA"]).unstack(f)
+    g = rel_df.groupby([RUN_COL] + SHAPE_ATTRS + [f, "TR"], observed=True)[[TARGET_COL, "BA"]].sum()
+    per_unit = (g[TARGET_COL] / g["BA"]).unstack(f)
     rel = per_unit.div(per_unit[base], axis=0).drop(columns=base)
-    all_rel = rel.groupby("TR").median()                 # the typical run at each term remaining
     for lev in rel.columns:
-        chart_no += 1
-        r_ = rel[lev].dropna().reset_index()
-        rel_tables[(f, lev)] = r_
-        x_max = int(r_["TR"].max())
-        fig, axes = plt.subplots(len(BENEFIT_PERIODS), len(BT_ORDER), figsize=(12, 2.6 * len(BENEFIT_PERIODS)), sharex=True, sharey=True, squeeze=False)
-        for i, bp in enumerate(BENEFIT_PERIODS):
-            for j, bt in enumerate(BT_ORDER):
-                ax = axes[i, j]
-                panel = r_[r_["Benefit Period"].astype(str).eq(bp) & r_["Benefit Type"].astype(str).eq(bt)]
-                ax.plot(all_rel.index, all_rel[lev], color=C_GREY, ls=":", lw=1.5, label="Median of the 32 runs")
-                for (ct, ps), d in panel.groupby(["Contract_Type", "Premium Segment"]):
-                    d = d.sort_values("TR")
-                    ax.plot(d["TR"], d[lev], color=ATTR_GROUP_COLOURS["Contract_Type"][str(ct)], ls="-" if str(ps) == "RP" else "--",
-                            lw=1.8, label=f"{ct}, {ps}")
-                ax.set_xlim(x_max + 0.5, 0.5)
-                if i == 0:
-                    ax.set_title(f"{bt}")
-                if j == 0:
-                    ax.set_ylabel(f"{bp}\nrelativity")
-                if i == len(BENEFIT_PERIODS) - 1:
-                    ax.set_xlabel("Term remaining (years)")
-        axes[0, 0].legend(fontsize=7)
-        fig.suptitle(f"Chart 3c.{chart_no} – {f} {lev} ÷ {f} {base}: capital per unit of benefit by term remaining, every run\n"
-                     "rows = benefit period, columns = benefit type; colour = contract type, line style = premium segment (RP solid, NLP dashed)", y=1.0)
-        fig.tight_layout()
-        save_chart(fig, f"relativity_{f}_{lev}")
+        rel_tables[(f, lev)] = rel[lev].dropna().reset_index()
 
 # Where the shapes differ: relativity by term remaining band, range over the 32 runs and the runs at each end
 rel_rows = []
@@ -885,20 +887,22 @@ show(rel_attr.sort_values(["Relativity", "Attribute", "TR band"]).round(3), "Rel
 # MAGIC %md
 # MAGIC **Interpretation.** **Benefit amounts.** The model points do not carry the same benefit amounts in every run. Occupation class 4 has half the benefit of class 1 in Level runs but 0.435 of it in Escalating runs. Age 40 and age 55 have 1.612 and 1.626 times the benefit of age 25 in NRA runs, but only 1.298 and 1.180 times in the STIP runs. Contract type and premium segment do not change the amounts.
 # MAGIC
-# MAGIC **Benefit period changes the shape of almost every factor.** 29 of the 32 factor × band cells differ by more than 5% between benefit periods.
+# MAGIC **Reading the charts.** In every panel the lines for one factor fall together towards expiry, so most of the shape over the remaining term is common to all levels. What differs between panels is the gap between the lines, which on the log scale is the relativity. The tables give that relativity run by run, averaged over term remaining bands.
 # MAGIC
-# MAGIC - **Deferred period** is where the shapes differ most. Long before expiry the deferred-52 relativity is 0.030 in STIP1 runs against 0.052 (STIP2), 0.085 (STIP5) and 0.090 (NRA) at 26–40 years. In STIP runs it rises to a peak 5 to 10 years before expiry and then falls; in NRA runs it is flatter until the last 10 years. Deferred 13 follows the same pattern (0.045 for STIP1 against 0.121 for NRA at 26–40 years). In the final year all benefit periods are close (deferred 13: 0.097 to 0.110).
-# MAGIC - **Sex** follows benefit period only. Male capital per unit of benefit is 0.466 of female capital in NRA runs at 26–40 years, against 0.938 (STIP1), 0.913 (STIP2) and 0.781 (STIP5). All benefit periods move towards about 0.90 to 0.96 in the final year.
-# MAGIC - **Smoker** is about 1.21 to 1.24 throughout for STIP1 and STIP2 runs and 1.29 to 1.32 for STIP5. In NRA runs it falls from 1.365 at 26–40 years to 1.123 in the final year.
-# MAGIC - **Age**: at 6–10 years remaining the age-55 relativity is 6.567 in NRA runs against 9.718 to 10.273 in the STIP runs.
+# MAGIC **Benefit period changes the gaps for almost every factor.** 30 of the 32 factor × band cells differ by more than 5% between benefit periods.
 # MAGIC
-# MAGIC **Benefit type matters mainly for age.** Long before expiry it also moves deferred period (deferred 52 at 26–40 years: 0.070 Escalating against 0.059 Level) and occupation. Age 40 is 2.176 to 2.234 times age 25 per unit of benefit in Escalating runs against 3.483 to 3.676 in Level runs, and age 55 is 5.065 to 5.530 against 13.289 to 14.166. Hypothesis: `BenefitAmount` is the starting benefit and does not change over the projection. In an Escalating run, a 25-year-old with a given term remaining is 15 to 30 years further into the policy than a 55-year-old, so their benefit has escalated further. The ratio per unit of starting benefit then understates the older ages. For sex and smoker the benefit-type gap is at most 1%. For occupation class it is at most 2.3% up to 25 years remaining and 8.0% beyond, so much of the occupation gap between benefit types in Chart 3a comes from the benefit amounts, not the risk.
+# MAGIC - **Deferred period** (Chart 3c.1) differs most. In the NRA row the deferred 13 and 52 lines run parallel to deferred 1 until the last few years. In the STIP rows they sit much further below deferred 1 long before expiry and close up towards it. At 26–40 years remaining the deferred-52 relativity is 0.030 in STIP1 runs against 0.051 (STIP2), 0.085 (STIP5) and 0.090 (NRA). Deferred 13 follows the same pattern (0.045 for STIP1 against 0.121 for NRA). In the final year the benefit periods are close (deferred 13: 0.098 to 0.113).
+# MAGIC - **Sex** (Chart 3c.4): the male line sits well below the female line only in the NRA row, and to a lesser extent STIP5. At 26–40 years remaining the male relativity is 0.467 in NRA runs against 0.939 (STIP1), 0.914 (STIP2) and 0.783 (STIP5). In the final year all benefit periods are between 0.896 and 0.954.
+# MAGIC - **Smoker** (Chart 3c.5) is about 1.21 to 1.24 in STIP1 and STIP2 runs and 1.30 to 1.32 in STIP5 runs throughout. In NRA runs it falls from 1.366 at 26–40 years to 1.108 in the final year.
+# MAGIC - **Age** (Chart 3c.2): at 6–10 years remaining the age-55 relativity is 1.630 in NRA runs against 2.477 to 2.634 in the STIP runs.
 # MAGIC
-# MAGIC **Contract type moves the level a little, more so far from expiry.** Reviewable runs have higher deferred-period relativities than Guaranteed runs (deferred 52: 0.079 against 0.070 at 11–25 years, 0.099 against 0.088 at 6–10). They have lower occupation, age and smoker relativities long before expiry (occupation 4 at 26–40 years: 1.993 against 2.099). 10 of the 32 cells differ by more than 5%, the largest by 12.8%. In the final year both contract types are the same.
+# MAGIC **Benefit type matters mainly for age.** In the Escalating NRA panels the three age lines lie almost on top of each other; in the Level panels the older ages sit clearly above age 25. Age 40 is 1.100 to 1.200 times age 25 per unit of benefit in Escalating runs against 1.810 to 1.905 in Level runs, and age 55 is 1.288 to 1.425 against 3.384 to 3.694. Hypothesis: `BenefitAmount` is the starting benefit and does not change over the projection. In an Escalating run, a 25-year-old with a given term remaining is 15 to 30 years further into the policy than a 55-year-old, so their benefit has escalated further. VaR per unit of starting benefit then overstates the young ages relative to the old. Benefit type also moves deferred period long before expiry (deferred 52 at 26–40 years: 0.069 Escalating against 0.059 Level) and occupation class 4 at 26–40 years (1.981 against 2.145, a gap of 8.3%). For sex and smoker the benefit-type gap is below 5% in every band.
 # MAGIC
-# MAGIC **Premium segment** makes no difference: no cell differs by more than 3.2%, and in the charts the solid and dashed lines lie on top of each other.
+# MAGIC **Contract type moves the gaps a little, more so far from expiry.** Reviewable runs have higher deferred-period relativities than Guaranteed runs (deferred 52: 0.079 against 0.071 at 11–25 years, 0.098 against 0.087 at 6–10) and a lower occupation relativity long before expiry (occupation 4 at 26–40 years: 2.009 against 2.116). 11 of the 32 cells differ by more than 5%, the largest by 12.3%. In the final year both contract types are the same.
 # MAGIC
-# MAGIC So the factors that vary inside a run share one shape over the remaining term for contract type, premium segment and, apart from age, benefit type. They differ by benefit period, above all for deferred period and sex. Benefit period is not a model input, and Test B (Section 7.6) shows that this is where the proxy moves capital between policies when a benefit period has not been seen.
+# MAGIC **Premium segment** makes no difference: no cell differs by more than 3.3%, which is why RP and NLP are added together in the charts.
+# MAGIC
+# MAGIC So for contract type, premium segment and, apart from age, benefit type the factors keep much the same gaps over the remaining term. The gaps differ by benefit period, above all for deferred period and sex. Benefit period is not a model input, and Test B (Section 7.6) shows that this is where the proxy moves capital between policies when a benefit period has not been seen.
 
 # COMMAND ----------
 
