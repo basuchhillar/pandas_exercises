@@ -1,11 +1,11 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Income Protection ERC proxy – model training (regression, no trees)
+# MAGIC # Income Protection ERC proxy – model fitting
 # MAGIC
 # MAGIC **Purpose**
 # MAGIC
 # MAGIC - Build a proxy for the stochastic ERC capital (`var_stochastic`, "VaR") for each model point and projection year.
-# MAGIC - A single regression formula: numeric fields, categorical flags and products of the two. No decision trees.
+# MAGIC - A single regression formula: numeric fields, categorical flags and products of the two.
 # MAGIC - No fixed cap on coefficients: each one must earn its place on unseen model points.
 # MAGIC - The exploratory analysis is in the companion notebook.
 # MAGIC
@@ -18,7 +18,9 @@
 # MAGIC
 # MAGIC 1. **Model 1 – numeric only:** the seven cashflow fields and their products.
 # MAGIC 2. **Model 2 – numeric, categorical and products:** as Model 1, plus product flags, term remaining, and their products with each other and with the cashflow fields.
-# MAGIC 3. **Benchmark:** the earlier E3 formula (6 coefficients).
+# MAGIC 3. **Benchmark – pre-recalibration model:** `ln(VaR) = a + b·ln(PV Commuted Claims) + c·ln(PV Claims)` (3 coefficients).
+# MAGIC    - Fitted without rows where PV Commuted Claims = 0; applied with `max(PV Commuted Claims, 1)`; VaR = `EXP(prediction)`.
+# MAGIC    - Its coefficients were fitted on an earlier dataset, which has since changed. Here the same form is refitted on the current data, on the same unseen-model-point folds as Models 1 and 2. So the test compares model forms on equal terms, not the coefficients in use.
 # MAGIC
 # MAGIC **Tests**
 # MAGIC
@@ -39,7 +41,6 @@
 # MAGIC - Upload to the data-lake folder that holds the input files and run all. Needs `numpy`, `pandas`, `scikit-learn`, `matplotlib`, `joblib`.
 # MAGIC - Input folder: found from the notebook location, or set `INPUT_DIR_OVERRIDE` (Section 0).
 # MAGIC - Outputs go to a new sub-folder (`OUTPUT_SUBFOLDER`). Run time on a 4-core node: about 7 to 12 minutes.
-# MAGIC - No Excel calculator is built in this version.
 
 # COMMAND ----------
 
@@ -79,7 +80,7 @@ pd.set_option("display.float_format", lambda v: f"{v:,.4f}")
 
 # ---- Locations --------------------------------------------------------------
 INPUT_DIR_OVERRIDE = None          # e.g. "/Volumes/catalog/schema/erc/ERC Recalibration"
-OUTPUT_SUBFOLDER = "outputs_v10_model_training"
+OUTPUT_SUBFOLDER = "outputs_v10_model_fitting"
 
 RP_FILE = "ERC_Fit_Data_RP_Recalibrated.csv"
 NLP_FILE = "ERC_Fit_Data_NLP_Recalibrated.csv"
@@ -410,7 +411,6 @@ show(mapping_validation, "Mapping validation (first 8 scenarios)", n=8)
 # MAGIC - Defined for every VaR ≥ 0. `ln(VaR)` fails at zero. The smallest VaR here is 1.29, but new data may contain zeros.
 # MAGIC - Same transform as the inputs, which contain genuine zeros: one `LN(1 + …)` / `EXP(…) − 1` pattern throughout.
 # MAGIC - Slightly less weight on tiny values (table below). Rows with VaR below 10 are 1.4% of rows.
-# MAGIC - In v6 the two targets differed by at most 0.3 points of mean error for the final model.
 
 # COMMAND ----------
 
@@ -1059,7 +1059,21 @@ show(fmt_pct(int_test, SHOW_COLS)[["Added to Model 2", "Coefficients", HEADLINE,
 
 # COMMAND ----------
 
-E3_TERMS = [("ln_PV_Commuted",), ("ln_PV_Claims",), ("ln_Active_Sick_Move",), ("ln_Sick_Recovery",), ("ln_SAR_Sick", "ln_Sick_Recovery")]
+class PreRecalibration:
+    """Pre-recalibration model: ln(VaR) = a + b ln(PV Commuted Claims) + c ln(PV Claims).
+    Fitted without the rows where PV Commuted Claims = 0; applied with max(PV Commuted Claims, 1); VaR = EXP(prediction)."""
+    FIELDS = ["PV Commuted Claims", "PV Claims"]
+
+    def _x(self, df):
+        return np.column_stack([np.ones(len(df))] + [np.log(pd.to_numeric(df[f]).clip(lower=1).to_numpy(float)) for f in self.FIELDS])
+
+    def fit(self, df):
+        d = df[pd.to_numeric(df["PV Commuted Claims"]) > 0]
+        self.beta_ = np.linalg.lstsq(self._x(d), np.log(d[TARGET_COL].to_numpy(float)), rcond=None)[0]
+        return self
+
+    def predict(self, df):
+        return np.exp(self._x(df) @ self.beta_)
 
 
 def cv_predict(make, seed):
@@ -1078,9 +1092,12 @@ def cv_predict(make, seed):
 
 SEED0 = CV_SEEDS[0]
 NAME1, NAME2 = f"{M1} ({len(final_terms[M1]) + 1} coefficients)", f"{M2} ({len(final_terms[M2]) + 1} coefficients)"
-MODELS = {"E3 – earlier work (6 coefficients)": lambda: Regression(E3_TERMS),
+MODELS = {"Pre-recalibration model (3 coefficients)": lambda: PreRecalibration(),
           NAME1: lambda: Regression(final_terms[M1]),
           NAME2: lambda: Regression(final_terms[M2])}
+pre = PreRecalibration().fit(model_data)
+print(f"Pre-recalibration model, refitted on all data: ln(VaR) = {pre.beta_[0]:.4f} + {pre.beta_[1]:.4f}·ln(max(PV Commuted Claims, 1)) "
+      f"+ {pre.beta_[2]:.4f}·ln(PV Claims) | rows used: {int((pd.to_numeric(model_data['PV Commuted Claims']) > 0).sum()):,} of {len(model_data):,}")
 cv_pred = {n: cv_predict(mk, SEED0) for n, mk in MODELS.items()}
 results = pd.DataFrame([{"Model": n, **measures(model_data, p)} for n, p in cv_pred.items()])
 show(fmt_pct(results, MAIN_COLS[:4] + ["All rows: MAPE", "All rows: within ±5%"])[["Model"] + MAIN_COLS[:4] + ["PV path: worst", "All rows: MAPE", "All rows: within ±5%"]].round(3),
@@ -1092,19 +1109,21 @@ show(fmt_pct(results, BAND_COLS)[["Model"] + BAND_COLS], "Results by duration ba
 # MAGIC %md
 # MAGIC **Interpretation**
 # MAGIC
-# MAGIC | | E3 | Model 1 | Model 2 |
+# MAGIC | | Pre-recalibration | Model 1 | Model 2 |
 # MAGIC |---|---|---|---|
-# MAGIC | Coefficients | 6 | 10 | 18 |
-# MAGIC | 1. PV-weighted row error | 18.3% | 14.8% | **11.3%** |
-# MAGIC | 2. PV path: mean error | 12.8% | 9.7% | **7.1%** |
-# MAGIC | 2. PV path: within ±2% | 8.6% | 10.5% | **20.5%** |
-# MAGIC | 2. PV path: within ±5% | 23.0% | 29.7% | **47.0%** |
-# MAGIC | 2. PV path: worst | 50.5% | 46.3% | **35.8%** |
-# MAGIC | 3. Years 1–5: mean error | 18.4% | 13.9% | **9.9%** |
-# MAGIC | 3. Years 6–10: mean error | 18.6% | 10.9% | **9.3%** |
+# MAGIC | Coefficients | 3 | 10 | 18 |
+# MAGIC | 1. PV-weighted row error | TBC | 14.8% | **11.3%** |
+# MAGIC | 2. PV path: mean error | TBC | 9.7% | **7.1%** |
+# MAGIC | 2. PV path: within ±2% | TBC | 10.5% | **20.5%** |
+# MAGIC | 2. PV path: within ±5% | TBC | 29.7% | **47.0%** |
+# MAGIC | 2. PV path: worst | TBC | 46.3% | **35.8%** |
+# MAGIC | 3. Years 1–5: mean error | TBC | 13.9% | **9.9%** |
+# MAGIC | 3. Years 6–10: mean error | TBC | 10.9% | **9.3%** |
+# MAGIC
+# MAGIC - TBC: pre-recalibration figures to be read from the output.
 # MAGIC
 # MAGIC - Model 2 is the best on every measure. Against Model 1 it gains 3.5 points on the headline for 8 more coefficients.
-# MAGIC - Both beat E3, most on the PV per path and the early years.
+# MAGIC - Gain over the pre-recalibration model: *(to be read from the output)*.
 # MAGIC - Model 2 still leaves just over half the paths outside ±5% on PV.
 
 # COMMAND ----------
@@ -1164,12 +1183,12 @@ save_chart(fig, "pv_per_path")
 # MAGIC %md
 # MAGIC **Interpretation**
 # MAGIC
-# MAGIC - **Year 1 is still the weakest early year:** Model 2 12.1%, Model 1 16.8%, E3 23.2%. Model 2 falls to 8.5% by year 5.
+# MAGIC - **Year 1 is the weakest early year:** Model 2 12.1%, Model 1 16.8%, pre-recalibration *(to be read from the output)*. Model 2 falls to 8.5% by year 5.
 # MAGIC   - This matters: years 1–5 hold 36.8% of the PV.
 # MAGIC   - Hypothesis: in year 1 some fields carry little information (for deferred 52, Sick Recovery is zero in year 1), so the formula has less to work with.
 # MAGIC - All models spike in the final year of each term (years 10, 25 and 40), where capital is small. Model 2: 11.9%, 14.4% and 26.2%. Years 26–40 hold only 4.4% of the PV.
 # MAGIC - Model 2 is below Model 1 in every year except 23, 38 and 39. The gap is widest in years 1 to 3 (4.1 to 6.1 points).
-# MAGIC - Chart 3 (left): at ±5% Model 2 covers 47.0% of paths, Model 1 29.7%, E3 23.0%.
+# MAGIC - Chart 3 (left): at ±5% Model 2 covers 47.0% of paths, Model 1 29.7%, pre-recalibration *(to be read from the output)*.
 # MAGIC - Chart 3 (right): Model 2's path PVs lie along the diagonal, with a wider spread for the largest paths.
 
 # COMMAND ----------
@@ -1197,7 +1216,7 @@ show(fmt_pct(seg, [c for c in seg.columns if c not in ("Cut", "Level")]), "PV-we
 # MAGIC %md
 # MAGIC **Interpretation**
 # MAGIC
-# MAGIC - Model 2 beats Model 1 and E3 in every segment shown.
+# MAGIC - Model 2 beats Model 1 in every segment shown. Pre-recalibration model: *(to be read from the output)*.
 # MAGIC - **Deferred 1 is the weak spot:** 12.2% (Model 2) against 6.3% (DP 13) and 6.2% (DP 52). It holds most of the capital, so it drives the headline.
 # MAGIC - **Reviewable** is still harder than Guaranteed: 12.7% against 10.2% (Model 2), despite the `REV` term.
 # MAGIC - Benefit period: STIP5 12.6%, STIP1 11.7%, NRA 11.1%, STIP2 9.5% (Model 2).
@@ -1212,7 +1231,7 @@ show(fmt_pct(seg, [c for c in seg.columns if c not in ("Cut", "Level")]), "PV-we
 # MAGIC **Test results**
 # MAGIC
 # MAGIC - Best regression: **Model 2 (18 coefficients)**. Headline 11.3%, PV path error 7.1%, 47.0% of paths within ±5%, years 1–5 error 9.9%.
-# MAGIC - Against E3 (18.3%, 12.8%, 23.0%, 18.4%) and Model 1 at 10 coefficients (14.8%, 9.7%, 29.7%, 13.9%).
+# MAGIC - Against Model 1 at 10 coefficients (14.8%, 9.7%, 29.7%, 13.9%) and the pre-recalibration model *(to be read from the output)*.
 # MAGIC - The gain over Model 1 comes from term remaining (3.64 points) and Guaranteed/Reviewable (1.94 points), each through products with the cashflow fields.
 # MAGIC - RP/NLP, NRA, sex, smoker and occupation add nothing measurable.
 # MAGIC - Products of factors, including Reviewable × term remaining, add nothing when tested directly (Section 6.2). NRA × term remaining is the closest, at up to 0.24 points.
@@ -1227,7 +1246,7 @@ show(fmt_pct(seg, [c for c in seg.columns if c not in ("Cut", "Level")]), "PV-we
 # MAGIC **Points for decision**
 # MAGIC
 # MAGIC 1. **Size against accuracy.** Each step beyond 22 coefficients gains under 0.25 points; 40 coefficients reach 9.4%. Is 18 coefficients and 47% of paths within ±5% acceptable for pricing?
-# MAGIC 2. **Term remaining** is the most valuable input in Model 2. It was earlier limited to the Reviewable discount. Confirm it is acceptable as a general input.
+# MAGIC 2. **Term remaining** is the most valuable input in Model 2. Confirm it is acceptable as a general input.
 # MAGIC 3. **Borderline terms.** Keep `LEVEL × ln_TR` and `AGE40 × ln_SAR_Active` (18 coefficients), or drop them (16 coefficients). Each costs 0.29 and 0.24 points when dropped alone; dropping both together is not tested here.
 # MAGIC 4. **NRA × term remaining.** Raises paths within ±5% on PV from 47.2% to about 50%, but worsens years 1–5 slightly. Not added, as early durations come first.
 # MAGIC 5. **Year 1 and deferred 1** are the weakest areas. Hypothesis: a fit that gives each row its PV weight would put more weight on them. To be tested.

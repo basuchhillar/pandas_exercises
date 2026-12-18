@@ -6,7 +6,7 @@
 # MAGIC
 # MAGIC - Look at the stochastic ERC capital (`var_stochastic`, "VaR") before any model is fitted.
 # MAGIC - Find which fields drive capital, and how the shape of capital inside a run differs between runs.
-# MAGIC - Feed the model training notebook, which picks up from the choice of `ln(1 + VaR)` as the modelled quantity.
+# MAGIC - Feed the model fitting notebook, which picks up from the choice of `ln(1 + VaR)` as the modelled quantity.
 # MAGIC
 # MAGIC **How the proxy is used in pricing**
 # MAGIC
@@ -982,9 +982,11 @@ print(rp_nlp["NLP_over_RP"].describe().to_string())
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC # 6. Check against the earlier exploratory work
+# MAGIC # 6. Drivers of the pre-recalibration model
 # MAGIC
-# MAGIC **Question:** do the earlier findings hold in this data?
+# MAGIC **Question:** the pre-recalibration model uses PV Commuted Claims and PV Claims. How do they relate to VaR in the current data?
+# MAGIC
+# MAGIC **Hypothesis**
 # MAGIC
 # MAGIC - PV Claims alone is a weak predictor of VaR.
 # MAGIC - PV Commuted Claims is a strong, almost straight-line predictor on the log scale.
@@ -1025,16 +1027,15 @@ save_chart(fig, "log_var_vs_pv_commuted")
 # MAGIC %md
 # MAGIC **Interpretation**
 # MAGIC
-# MAGIC - Matches the earlier work.
 # MAGIC - PV Claims alone gives a wide, fanned cloud, spread by projection year.
 # MAGIC - PV Commuted Claims gives a near-straight line on the log scale, with a level shift by deferred period and streaks by term remaining.
 # MAGIC - So PV Commuted Claims is the main driver. A second field (PV Claims, the movements) is needed to separate new claims from older ones.
-# MAGIC - This is the starting point for the regression formula in the model training notebook.
+# MAGIC - This is the starting point for the regression formula in the model fitting notebook.
 
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC # 7. Summary for the model training notebook
+# MAGIC # 7. Summary for the model fitting notebook
 # MAGIC
 # MAGIC - **Scale:** VaR is very skewed and its relationship with the cashflow fields is multiplicative. Model on the log scale.
 # MAGIC - **Main driver:** PV Commuted Claims, with PV Claims and the movements as second fields.
@@ -1051,7 +1052,7 @@ save_chart(fig, "log_var_vs_pv_commuted")
 
 # COMMAND ----------
 
-# Tables behind the charts, for the model training notebook and review
+# Tables behind the charts, for the model fitting notebook and review
 for name, frame in {
     "01_run_structure": run_structure, "02_benefit_amounts": ba_tab.reset_index(),
     "03_relativity_gaps_by_attribute": rel_attr, "04_reviewable_guaranteed_by_dp_and_tr": ratio_summary.reset_index().astype({"TR band": str}),
