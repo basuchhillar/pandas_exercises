@@ -167,3 +167,13 @@ The v6 notebook is split into two notebooks. v6 is kept unchanged.
 - Same models, settings and results as v9.
 - New Section 6.2: products of factors (for example Reviewable × term remaining, NRA × term remaining, Reviewable × NRA) and three-way products (factor × term remaining × cashflow field) are added to Model 2 one at a time and measured on unseen model points.
 - None reaches the 0.25-point bar; NRA × term remaining is the closest. Run time: about 7 to 12 minutes.
+
+# v11 – model fitting, restructured in four steps
+
+`IP_ERC_Proxy_v11_Model_Fitting` (.py / .ipynb). v10 is kept unchanged.
+
+- Step 1: pre-recalibration model, ln(VaR) on ln(PV Commuted Claims) and ln(PV Claims), refitted on the updated data and tested on unseen model points.
+- Step 2: stepwise selection, numeric only (Model 1) and numeric, categorical and products (Model 2).
+- Step 3: selecting the model: 0.25-point rule, sign and backward checks, value of each input, products of factors, comparison with the pre-recalibration model.
+- Step 4: the selected model in detail: actual against modelled VaR by projection year for each rating factor, PV of VaR by rating factor and by ERC scenario, over- or under-statement by year, years 1–5 by rating factor, largest path errors, error by segment.
+- Run time: about 8 to 12 minutes. Outputs go to `outputs_v11_model_fitting`.
