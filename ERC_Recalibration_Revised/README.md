@@ -186,3 +186,11 @@ The v6 notebook is split into two notebooks. v6 is kept unchanged.
 - NLP, NRA, Reviewable and Level × term remaining always included in Model 2.
 - Product flag × term remaining × cashflow field added to the stepwise candidates (114 in all).
 - Selected model: Model 2, 17 coefficients.
+
+# v13 – checks on the final model
+
+`IP_ERC_Proxy_v13_Model_Fitting` (.py / .ipynb). v12 is kept unchanged.
+
+- Steps 1–4 as v12.
+- Step 5 (Section 8): cross-validation of the final model with its terms fixed (fitting data against unseen model points, 5 repeats), and the single model against models split by Reviewable/Guaranteed, NLP/RP and 2 × 2, each segment model with the same terms and its own coefficients.
+- Outputs go to `outputs_v13_model_fitting`.
