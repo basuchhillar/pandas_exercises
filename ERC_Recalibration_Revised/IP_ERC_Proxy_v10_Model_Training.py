@@ -1,0 +1,1256 @@
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Income Protection ERC proxy – model training (regression, no trees)
+# MAGIC
+# MAGIC **Purpose**
+# MAGIC
+# MAGIC - Build a proxy for the stochastic ERC capital (`var_stochastic`, "VaR") for each model point and projection year.
+# MAGIC - A single regression formula: numeric fields, categorical flags and products of the two. No decision trees.
+# MAGIC - No fixed cap on coefficients: each one must earn its place on unseen model points.
+# MAGIC - The exploratory analysis is in the companion notebook.
+# MAGIC
+# MAGIC **Priorities**
+# MAGIC
+# MAGIC - The PV of VaR must be right. The year-by-year VaR also matters.
+# MAGIC - Early durations carry most of the PV, so they come first (Section 2.2).
+# MAGIC
+# MAGIC **Models compared**
+# MAGIC
+# MAGIC 1. **Model 1 – numeric only:** the seven cashflow fields and their products.
+# MAGIC 2. **Model 2 – numeric, categorical and products:** as Model 1, plus product flags, term remaining, and their products with each other and with the cashflow fields.
+# MAGIC 3. **Benchmark:** the earlier E3 formula (6 coefficients).
+# MAGIC
+# MAGIC **Tests**
+# MAGIC
+# MAGIC - Unseen model points only: whole model points are held out in all 32 runs.
+# MAGIC - Three measures: PV-weighted row error (headline), PV of VaR per path, and row error by duration band.
+# MAGIC - Each extra coefficient must earn its place. Overfitting and unstable terms are checked (Section 5).
+# MAGIC
+# MAGIC **Model rules**
+# MAGIC
+# MAGIC - `Weight` and `Count` are not used. RP-only fields are dropped on load. Missing values are never set to zero.
+# MAGIC - Deferred Period is not an input; it is used only to report results.
+# MAGIC - `Term` and `Year` are not inputs.
+# MAGIC - Product flags (RP/NLP, NRA against non-NRA, Guaranteed/Reviewable, Escalating/Level, sex, smoker, occupation, entry age) and term remaining are tested as inputs.
+# MAGIC - Fixed and repeatable: least squares, fixed folds and seeds.
+# MAGIC
+# MAGIC **How to run**
+# MAGIC
+# MAGIC - Upload to the data-lake folder that holds the input files and run all. Needs `numpy`, `pandas`, `scikit-learn`, `matplotlib`, `joblib`.
+# MAGIC - Input folder: found from the notebook location, or set `INPUT_DIR_OVERRIDE` (Section 0).
+# MAGIC - Outputs go to a new sub-folder (`OUTPUT_SUBFOLDER`). Run time on a 4-core node: about 7 to 12 minutes.
+# MAGIC - No Excel calculator is built in this version.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 0. Configuration and helpers
+# MAGIC
+# MAGIC - Settings a reviewer may want to change are here: number of folds and repeats, search limit on coefficients, minimum gain per coefficient, sign-stability bar.
+
+# COMMAND ----------
+
+# 0.1 Imports and configuration
+import os
+import io
+import json
+import shutil
+import tempfile
+import warnings
+from pathlib import Path
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+
+from joblib import Parallel, delayed
+from threadpoolctl import threadpool_limits
+import sklearn
+import joblib
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning, module="matplotlib")
+pd.set_option("display.width", 220)
+pd.set_option("display.max_columns", 60)
+pd.set_option("display.float_format", lambda v: f"{v:,.4f}")
+
+# ---- Locations --------------------------------------------------------------
+INPUT_DIR_OVERRIDE = None          # e.g. "/Volumes/catalog/schema/erc/ERC Recalibration"
+OUTPUT_SUBFOLDER = "outputs_v10_model_training"
+
+RP_FILE = "ERC_Fit_Data_RP_Recalibrated.csv"
+NLP_FILE = "ERC_Fit_Data_NLP_Recalibrated.csv"
+MAPPING_FILE = "ERC_Run_Mapping.csv"
+
+# ---- Identifiers and target ---------------------------------------------------
+TARGET_COL = "var_stochastic"
+RUN_COL = "ERC_Run"                # independent ERC scenario
+PRICING_RUN_COL = "Run"            # shared by a Guaranteed/Reviewable pair: used only to keep pairs together
+YEAR_COL = "Year"
+MP_COL = "MP_ID"
+TERM_COL = "Term"                  # never a predictor
+RP_ONLY_FIELDS = ["Premium scalar", "commuted_claims", "pv_commuted_claims"]   # dropped if present; never used
+
+# ---- Tests: unseen model points only ----------------------------------------
+N_FOLDS = 5                        # each fold holds out about 14 of the 72 model points in all 32 runs
+CV_SEEDS = [42, 43, 44, 45, 46]    # the 5-fold split is repeated with 5 seeds
+RANDOM_STATE = 42
+
+# ---- Regression models ----------------------------------------------------------
+MAX_COEFFICIENTS = 40              # search limit, including the intercept (not a target)
+MIN_GAIN_PER_COEFFICIENT = 0.25    # percentage points of the headline measure an extra coefficient must earn
+SIGN_STABLE_MIN = 23               # a term must keep its sign in at least this many of the 25 refits
+
+# ---- Chart palette -------------------------------------------------------------
+# Each run attribute keeps the same colours in every chart, so a colour never means two things.
+C_GUAR, C_REV = "#257de0", "#f47230"          # contract type: Guaranteed blue, Reviewable orange
+C_RP, C_NLP = "#00b894", "#6a4ce2"            # premium segment: RP teal, NLP purple
+C_ESC, C_LEV = "#c2185b", "#9a7b00"           # benefit type: Escalating crimson, Level olive
+DP_COLOURS = {"1": "#1f1f1f", "13": "#6e6e6e", "52": "#b0b0b0"}   # deferred period: dark to light grey
+BP_COLOURS = {"NRA": "#1f1f1f", "STIP1": "#e6a817", "STIP2": "#c46a00", "STIP5": "#7f3b08"}   # benefit period: NRA black, STIP light to dark brown
+# Charts that compare models or test sets use black and grey with different line styles and markers.
+C_INK, C_MID = "#1f1f1f", "#6e6e6e"
+C_GREY = "#8c8c8c"
+plt.rcParams.update({
+    "figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.25, "axes.spines.top": False,
+    "axes.spines.right": False, "axes.titlesize": 11, "axes.labelsize": 10, "legend.frameon": False,
+})
+
+print("pandas", pd.__version__, "| numpy", np.__version__, "| scikit-learn", sklearn.__version__,
+      "| matplotlib", matplotlib.__version__)
+
+
+# COMMAND ----------
+
+# 0.2 File-system helpers (Workspace, Volumes, DBFS FUSE and cloud URIs) and display helpers
+
+_URI_PREFIXES = ("abfss://", "abfs://", "wasbs://", "s3://", "s3a://", "gs://", "dbfs:/")
+
+
+def _dbutils():
+    try:
+        return dbutils  # noqa: F821  (defined in Databricks)
+    except NameError:
+        try:
+            from pyspark.dbutils import DBUtils
+            from pyspark.sql import SparkSession
+            return DBUtils(SparkSession.builder.getOrCreate())
+        except Exception:
+            return None
+
+
+def infer_input_dir():
+    """Locate the folder holding this notebook/script and the input files."""
+    if INPUT_DIR_OVERRIDE:
+        return str(INPUT_DIR_OVERRIDE)
+    if os.environ.get("ERC_INPUT_DIR"):
+        return os.environ["ERC_INPUT_DIR"]
+    du = _dbutils()
+    if du is not None:
+        try:
+            du.widgets.text("input_dir", "")
+            value = du.widgets.get("input_dir").strip()
+            if value:
+                return value
+        except Exception:
+            pass
+        try:
+            nb_path = du.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+            if not nb_path.startswith("/Workspace"):
+                nb_path = "/Workspace" + nb_path
+            return str(Path(nb_path).parent)
+        except Exception:
+            pass
+    try:
+        return str(Path(__file__).resolve().parent)
+    except NameError:
+        return os.getcwd()
+
+
+def is_uri(path):
+    return str(path).startswith(_URI_PREFIXES)
+
+
+def join_path(folder, name):
+    folder = str(folder).rstrip("/")
+    return f"{folder}/{name}"
+
+
+def fuse_path(path):
+    """dbfs:/x -> /dbfs/x when the FUSE mount is available."""
+    path = str(path)
+    if path.startswith("dbfs:/") and os.path.isdir("/dbfs"):
+        return "/dbfs/" + path[len("dbfs:/"):].lstrip("/")
+    return path
+
+
+_STAGING = Path(tempfile.mkdtemp(prefix="erc_"))
+
+
+def local_copy_for_read(path):
+    """Return a local path that pandas can open; copies cloud URIs to local disk."""
+    path = fuse_path(path)
+    if not is_uri(path):
+        return path
+    du = _dbutils()
+    if du is None:
+        raise RuntimeError(f"Cannot read {path}: dbutils is not available outside Databricks.")
+    local = _STAGING / ("in_" + Path(path).name)
+    du.fs.cp(path, "file:" + str(local))
+    return str(local)
+
+
+def exists(path):
+    path = fuse_path(path)
+    if not is_uri(path):
+        return os.path.exists(path)
+    du = _dbutils()
+    try:
+        du.fs.ls(path)
+        return True
+    except Exception:
+        return False
+
+
+def _publish(local_file, rel_name):
+    """Copy a locally written file to OUTPUT_DIR when OUTPUT_DIR is a cloud URI."""
+    if is_uri(OUTPUT_DIR):
+        _dbutils().fs.cp("file:" + str(local_file), join_path(OUTPUT_DIR, rel_name))
+
+
+def out_path(rel_name):
+    """Path to write an output file. Cloud URIs are staged locally then published."""
+    if is_uri(OUTPUT_DIR):
+        p = _STAGING / "out" / rel_name
+    else:
+        p = Path(fuse_path(OUTPUT_DIR)) / rel_name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+OUTPUT_FILES = []
+
+
+def save_csv(frame, name):
+    p = out_path(f"{name}.csv")
+    frame.to_csv(p, index=False)
+    _publish(p, f"{name}.csv")
+    OUTPUT_FILES.append(f"{name}.csv")
+
+
+CHART_COUNTER = [0]
+
+
+def save_chart(fig, slug):
+    """Show the chart inline (notebook) and save it as PNG in charts/."""
+    CHART_COUNTER[0] += 1
+    rel = f"charts/{CHART_COUNTER[0]:02d}_{slug}.png"
+    p = out_path(rel)
+    fig.savefig(p, dpi=150, bbox_inches="tight")
+    _publish(p, rel)
+    OUTPUT_FILES.append(rel)
+    try:
+        plt.show()
+    finally:
+        plt.close(fig)
+
+
+def show(frame, title=None, n=None, floatfmt=None):
+    """Display a table in Databricks/Jupyter, or print it when run as a script."""
+    if title:
+        print(f"\n### {title}")
+    view = frame if n is None else frame.head(n)
+    try:
+        from IPython import get_ipython
+        if get_ipython() is not None:
+            from IPython.display import display as _ipy_display
+            _ipy_display(view)
+            return
+    except Exception:
+        pass
+    print(view.to_string(index=False))
+
+
+def pct(x, d=1):
+    return f"{100 * x:.{d}f}%"
+
+
+INPUT_DIR = infer_input_dir()
+OUTPUT_DIR = os.environ.get("ERC_OUTPUT_DIR", join_path(INPUT_DIR, OUTPUT_SUBFOLDER))
+if not is_uri(OUTPUT_DIR):
+    Path(fuse_path(OUTPUT_DIR)).mkdir(parents=True, exist_ok=True)
+if os.path.abspath(fuse_path(OUTPUT_DIR)) == os.path.abspath(fuse_path(INPUT_DIR)):
+    raise ValueError("The output folder must be a separate sub-folder, not the input folder.")
+
+print("Input folder :", INPUT_DIR)
+print("Output folder:", OUTPUT_DIR, "(separate sub-folder; existing files are not touched)")
+
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 1. Data
+# MAGIC
+# MAGIC - Load and check the data. The full data review is in the exploratory notebook.
+# MAGIC - Any failed check stops the notebook.
+
+# COMMAND ----------
+
+# 1.1 Load inputs
+paths = {k: join_path(INPUT_DIR, v) for k, v in {"rp": RP_FILE, "nlp": NLP_FILE, "mapping": MAPPING_FILE}.items()}
+for key, p in paths.items():
+    if not exists(p):
+        raise FileNotFoundError(f"Missing input '{key}': {p}. Check INPUT_DIR (Section 0).")
+
+rp = pd.read_csv(local_copy_for_read(paths["rp"]), low_memory=False)
+nlp = pd.read_csv(local_copy_for_read(paths["nlp"]), low_memory=False)
+run_mapping = pd.read_csv(local_copy_for_read(paths["mapping"]), low_memory=False)
+
+dropped = sorted((set(rp.columns) | set(nlp.columns)) & set(RP_ONLY_FIELDS))
+rp = rp.drop(columns=[c for c in RP_ONLY_FIELDS if c in rp.columns])
+nlp = nlp.drop(columns=[c for c in RP_ONLY_FIELDS if c in nlp.columns])
+rp["_Input_Dataset"] = "RP"
+nlp["_Input_Dataset"] = "NLP"
+data = pd.concat([rp, nlp], ignore_index=True, sort=False)
+
+print(f"RP rows {len(rp):,} | NLP rows {len(nlp):,} | combined {len(data):,}")
+print("RP-only fields dropped on load:", dropped if dropped else "none present")
+
+
+# COMMAND ----------
+
+# 1.2 Schema and mapping checks
+required_cols = [
+    "Run", "ERC_Run", "Contract_Type", "Benefit Period", "MP_ID", "Age", "Term", "Sex", "Smoker",
+    "OccClass", "DefPeriod", "Premium Type", "Benefit Type", "Year", "Interest Rate",
+    "PV Premiums", "PV Claims", "PV Commuted Claims",
+    "Annual Sum at Risk Active Lives EOY", "Annual Sum at Risk Sick Lives EOY",
+    "Movement: Active Sick", "Movement: Sick Recovery", TARGET_COL,
+]
+missing_cols = sorted(set(required_cols) - set(data.columns))
+if missing_cols:
+    raise ValueError(f"Fitting data is missing columns: {missing_cols}")
+
+for frame in (data, run_mapping):
+    for c in ("Run", "ERC_Run"):
+        frame[c] = frame[c].astype(str).str.strip()
+data[MP_COL] = data[MP_COL].astype(str).str.strip()
+numeric_inputs = ["Age", "Term", "OccClass", "DefPeriod", "Year", "Interest Rate", "PV Premiums", "PV Claims", "PV Commuted Claims",
+                  "Annual Sum at Risk Active Lives EOY", "Annual Sum at Risk Sick Lives EOY",
+                  "Movement: Active Sick", "Movement: Sick Recovery", TARGET_COL]
+for c in numeric_inputs:
+    data[c] = pd.to_numeric(data[c], errors="coerce")
+
+rp_types = set(data.loc[data["_Input_Dataset"].eq("RP"), "Premium Type"].astype(str))
+nlp_types = set(data.loc[data["_Input_Dataset"].eq("NLP"), "Premium Type"].astype(str))
+if rp_types != {"Risk Premium"} or nlp_types != {"Level Premium"}:
+    raise ValueError(f"Unexpected Premium Type values: RP {rp_types}, NLP {nlp_types}")
+data["Premium Segment"] = np.where(data["Premium Type"].eq("Risk Premium"), "RP", "NLP")
+
+if run_mapping["ERC_Run"].duplicated().any():
+    raise ValueError("ERC_Run duplicated in the mapping file.")
+if run_mapping["ERC_Run"].nunique() != 32 or run_mapping["Run"].nunique() != 16:
+    raise ValueError("Expected 32 ERC scenarios on 16 pricing runs.")
+
+mapping_rows = []
+for _, m in run_mapping.iterrows():
+    s = data.loc[data["ERC_Run"].eq(m["ERC_Run"])]
+    one = lambda col, val: s[col].astype(str).nunique() == 1 and s[col].astype(str).iloc[0] == str(val)
+    mapping_rows.append({
+        "ERC_Run": m["ERC_Run"], "Run": m["Run"], "Contract_Type": m["Contract_Type"],
+        "Premium_Code": m["Premium_Code"], "Benefit Type": m["Benefit Type"], "Benefit Period": m["Benefit Period"],
+        "Rows": len(s), "Model_Points": s[MP_COL].nunique(),
+        "Run_match": len(s) > 0 and one("Run", m["Run"]),
+        "Contract_match": len(s) > 0 and one("Contract_Type", m["Contract_Type"]),
+        "Premium_match": len(s) > 0 and one("Premium Type", m["Premium Type"]),
+        "Benefit_Type_match": len(s) > 0 and one("Benefit Type", m["Benefit Type"]),
+        "Benefit_Period_match": len(s) > 0 and one("Benefit Period", m["Benefit Period"]),
+    })
+mapping_validation = pd.DataFrame(mapping_rows)
+check_cols = [c for c in mapping_validation if c.endswith("_match")]
+if not mapping_validation[check_cols].all().all():
+    show(mapping_validation)
+    raise ValueError("Run mapping validation failed.")
+
+if data.duplicated([RUN_COL, MP_COL, YEAR_COL]).any():
+    raise ValueError("Duplicate ERC_Run / MP_ID / Year keys.")
+if data[TARGET_COL].isna().any() or (data[TARGET_COL] < 0).any():
+    raise ValueError("var_stochastic must be present and non-negative.")
+data["Term Remaining"] = data["Term"] - data[YEAR_COL] + 1       # diagnostic only
+if (data["Term Remaining"] < 1).any():
+    raise ValueError("Rows beyond the policy term found.")
+
+print("All schema, key and mapping checks passed.")
+print(f"{data[RUN_COL].nunique()} ERC scenarios | {data[PRICING_RUN_COL].nunique()} pricing runs | "
+      f"{data[MP_COL].nunique()} model points | years {int(data[YEAR_COL].min())}-{int(data[YEAR_COL].max())}")
+show(mapping_validation, "Mapping validation (first 8 scenarios)", n=8)
+
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 2. The modelled quantity and the inputs
+# MAGIC
+# MAGIC ## 2.1 Why `ln(1 + VaR)`
+# MAGIC
+# MAGIC - The models fit `ln(1 + VaR)`. Capital is `VaR = EXP(prediction) × S − 1`.
+# MAGIC - `S` corrects the small downward bias from taking `EXP` of a fitted log: the average of `EXP(residual)` on the fitting rows.
+# MAGIC
+# MAGIC **Why not VaR itself**
+# MAGIC
+# MAGIC - VaR is very skewed (exploratory Chart 1). A fit on the capital scale is dominated by the largest values.
+# MAGIC - VaR moves in proportion to its drivers: straight on the log scale, fanned on the capital scale (exploratory Charts 2, 8, 9).
+# MAGIC - A formula on the capital scale can give negative capital. On the log scale it cannot.
+# MAGIC
+# MAGIC **Why `ln(1 + VaR)` rather than `ln(VaR)`**
+# MAGIC
+# MAGIC - Defined for every VaR ≥ 0. `ln(VaR)` fails at zero. The smallest VaR here is 1.29, but new data may contain zeros.
+# MAGIC - Same transform as the inputs, which contain genuine zeros: one `LN(1 + …)` / `EXP(…) − 1` pattern throughout.
+# MAGIC - Slightly less weight on tiny values (table below). Rows with VaR below 10 are 1.4% of rows.
+# MAGIC - In v6 the two targets differed by at most 0.3 points of mean error for the final model.
+
+# COMMAND ----------
+
+_v = data[TARGET_COL]
+transform_note = pd.DataFrame({
+    "VaR": [1.5, 5, 10, 50, 200, 1000, 5000],
+})
+transform_note["Effect of a 1% change on ln(VaR)"] = 0.01
+transform_note["Effect on ln(1+VaR)"] = 0.01 * transform_note["VaR"] / (1 + transform_note["VaR"])
+transform_note["Ratio"] = transform_note["Effect on ln(1+VaR)"] / transform_note["Effect of a 1% change on ln(VaR)"]
+show(transform_note.round(4), "Sensitivity of the two transforms to a 1% change in VaR")
+print(f"Smallest VaR {_v.min():.2f} | median {_v.median():.0f} | largest {_v.max():,.0f} | rows with VaR < 10: {(_v < 10).sum():,} of {len(_v):,} ({(_v < 10).mean():.1%}) | zeros: {(_v == 0).sum()}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 2.2 Inputs and the PV weight of each row
+# MAGIC
+# MAGIC **Numeric (both models):** seven cashflow fields, each `ln(1 + max(x, 0))`, and all products of two of them.
+# MAGIC
+# MAGIC | Input | Source field |
+# MAGIC |---|---|
+# MAGIC | `ln_PV_Commuted` | PV Commuted Claims |
+# MAGIC | `ln_PV_Claims` | PV Claims |
+# MAGIC | `ln_PV_Premiums` | PV Premiums |
+# MAGIC | `ln_SAR_Active` | Annual Sum at Risk Active Lives EOY |
+# MAGIC | `ln_SAR_Sick` | Annual Sum at Risk Sick Lives EOY |
+# MAGIC | `ln_Active_Sick_Move` | Movement: Active Sick |
+# MAGIC | `ln_Sick_Recovery` | Movement: Sick Recovery |
+# MAGIC
+# MAGIC **Categorical (Model 2 only)**
+# MAGIC
+# MAGIC | Input | Definition |
+# MAGIC |---|---|
+# MAGIC | `NLP` | 1 for NLP, 0 for RP |
+# MAGIC | `NRA` | 1 for NRA benefit period, 0 for STIP1, STIP2, STIP5 |
+# MAGIC | `REV` | 1 for Reviewable, 0 for Guaranteed |
+# MAGIC | `LEVEL` | 1 for Level, 0 for Escalating |
+# MAGIC | `MALE`, `SMOKER` | 1 for male, 1 for smoker |
+# MAGIC | `OCC4` | 1 for occupation class 4, 0 for class 1 |
+# MAGIC | `AGE40`, `AGE55` | 1 for entry age 40, 1 for entry age 55 (base: entry age 25) |
+# MAGIC | `ln_TR` | ln(Term Remaining); 0 in the final year |
+# MAGIC
+# MAGIC - Model 2 may also use `ln_TR²`, flag × flag, flag × `ln_TR`, and flag or `ln_TR` × any cashflow field.
+# MAGIC
+# MAGIC **PV weight of a row**
+# MAGIC
+# MAGIC - PV of VaR of a path = Σ discount_t × (0.5 VaR_t + 0.5 VaR_t+1), discounted with `Interest Rate`.
+# MAGIC - So each row's VaR carries a weight 0.5 discount_t + 0.5 discount_t−1. Σ weight × VaR is exactly the PV.
+# MAGIC - The headline measure uses this weight (Section 3).
+# MAGIC
+# MAGIC **Look for:** how much of the PV of VaR sits in the early years.
+
+# COMMAND ----------
+
+LOG1P_FEATURES = {
+    "ln_PV_Commuted": "PV Commuted Claims",
+    "ln_PV_Claims": "PV Claims",
+    "ln_PV_Premiums": "PV Premiums",
+    "ln_SAR_Active": "Annual Sum at Risk Active Lives EOY",
+    "ln_SAR_Sick": "Annual Sum at Risk Sick Lives EOY",
+    "ln_Active_Sick_Move": "Movement: Active Sick",
+    "ln_Sick_Recovery": "Movement: Sick Recovery",
+}
+NUMERIC_FEATURES = list(LOG1P_FEATURES)
+DURATION_BANDS = [(1, 5), (6, 10), (11, 25), (26, 40)]
+DURATION_LABELS = [f"Years {a}-{b}" for a, b in DURATION_BANDS]
+
+md_ = data.copy()
+for out_col, src in LOG1P_FEATURES.items():
+    md_[out_col] = np.log1p(pd.to_numeric(md_[src], errors="coerce").clip(lower=0))
+md_["NLP"] = md_["Premium Segment"].astype(str).str.strip().eq("NLP").astype(float)          # 1 = NLP, 0 = RP
+md_["NRA"] = md_["Benefit Period"].astype(str).str.strip().eq("NRA").astype(float)           # 1 = NRA, 0 = STIP1/2/5
+md_["ln_TR"] = np.log(md_["Term Remaining"].astype(float))                                   # 0 in the final year
+# Further 0/1 indicators for the rating factors (base level = 0). Deferred period is not an input.
+md_["REV"] = md_["Contract_Type"].astype(str).str.strip().eq("Reviewable").astype(float)
+md_["LEVEL"] = md_["Benefit Type"].astype(str).str.strip().eq("Level").astype(float)
+md_["MALE"] = md_["Sex"].astype(str).str.strip().eq("M").astype(float)
+md_["SMOKER"] = md_["Smoker"].astype(str).str.strip().eq("S").astype(float)
+md_["OCC4"] = pd.to_numeric(md_["OccClass"]).eq(4).astype(float)
+md_["AGE40"] = pd.to_numeric(md_["Age"]).eq(40).astype(float)
+md_["AGE55"] = pd.to_numeric(md_["Age"]).eq(55).astype(float)
+md_["Path_ID"] = md_[RUN_COL].astype(str) + "_" + md_[MP_COL].astype(str)
+md_["Duration band"] = pd.cut(md_[YEAR_COL], [0, 5, 10, 25, 40], labels=DURATION_LABELS).astype(str)
+md_ = md_.sort_values(["Path_ID", YEAR_COL]).reset_index(drop=True)
+
+# Weight of each row in the PV of VaR of its scenario path.
+# PV = sum over t of disc_t x (0.5 VaR_t + 0.5 VaR_t+1), so VaR_t carries 0.5 disc_t + 0.5 disc_t-1 (disc_0 = 0).
+g_ = md_.groupby("Path_ID", sort=False)
+md_["disc"] = g_["Interest Rate"].transform(lambda s: ((1 + s / 100) ** -1).cumprod())
+md_["pv_weight"] = 0.5 * md_["disc"] + 0.5 * g_["disc"].shift(1).fillna(0)
+md_["Y_LOG"] = np.log1p(md_[TARGET_COL])
+model_data = md_
+check_pv = (model_data["pv_weight"] * model_data[TARGET_COL]).sum()
+mid = 0.5 * model_data[TARGET_COL] + 0.5 * g_[TARGET_COL].shift(-1).fillna(0)
+assert abs(check_pv / (mid * model_data["disc"]).sum() - 1) < 1e-12
+pv_share = (model_data.assign(pv=model_data["pv_weight"] * model_data[TARGET_COL])
+            .groupby("Duration band")["pv"].sum().reindex(DURATION_LABELS) / check_pv)
+show(pv_share.rename("Share of total PV of VaR").round(3).reset_index(), "Where the PV of VaR sits, by projection year")
+print(f"{model_data[MP_COL].nunique()} model points, {model_data['Path_ID'].nunique():,} scenario paths, {len(model_data):,} rows")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 3. How the models are tested
+# MAGIC
+# MAGIC **Unseen model points**
+# MAGIC
+# MAGIC - The 72 model points are split into 5 groups (14 or 15 each), balanced by deferred period.
+# MAGIC - Each group is predicted by a model fitted on the other four, **in all 32 runs at once**. So the model has never seen that model point in any run.
+# MAGIC - The split is repeated with 5 seeds; results are averaged unless stated.
+# MAGIC - Runs are not held out.
+# MAGIC
+# MAGIC **Three measures** (all on VaR itself, not its log)
+# MAGIC
+# MAGIC | Measure | Definition | Why |
+# MAGIC |---|---|---|
+# MAGIC | **1. PV-weighted row error (headline)** | Σ PV weight × \|predicted − actual\| ÷ Σ PV weight × actual | Year-by-year error, weighted by each row's share of the PV. Early years and large capital count most. Errors in different years cannot offset |
+# MAGIC | **2. PV of VaR per path** | For each scenario path (model point × run): \|predicted PV ÷ actual PV − 1\|. Mean, share within ±2% and ±5%, worst | The pricing quantity |
+# MAGIC | **3. Row error by duration band** | Mean % error and share within ±5% for years 1–5, 6–10, 11–25, 26–40 | Accuracy of each projection, early years first |
+# MAGIC
+# MAGIC **Example (measure 1):** two rows, PV weights 0.9 and 0.5, actual 100 and 100, predicted 110 and 80. Error = (0.9 × 10 + 0.5 × 20) ÷ (0.9 × 100 + 0.5 × 100) = 19 ÷ 140 = 13.6%.
+# MAGIC
+# MAGIC **Rules for adding a coefficient**
+# MAGIC
+# MAGIC - Terms are added one at a time (Section 4).
+# MAGIC - A coefficient must improve measure 1 on unseen model points by at least **0.25 percentage points** (average of the 5 repeats). Stop when two in a row fall short (one alone can be noise), and keep the size before them.
+# MAGIC - Overfitting check: measure 1 on the fitting data against unseen model points. A widening gap means overfitting.
+# MAGIC - Overcomplication checks (Section 5): a term is dropped if its sign is not the same in at least 23 of 25 refits, or if removing it costs less than 0.05 points on unseen model points.
+
+# COMMAND ----------
+
+def measures(frame, pred):
+    """The three test measures (plus overall row errors) for predictions `pred` on the rows of `frame`."""
+    a = frame[TARGET_COL].to_numpy(float)
+    p = np.asarray(pred, float)
+    w = frame["pv_weight"].to_numpy(float)
+    ape = np.abs(p - a) / a
+    out = {"PV-weighted row error": np.sum(w * np.abs(p - a)) / np.sum(w * a)}
+    pv = pd.DataFrame({"id": frame["Path_ID"].to_numpy(), "a": w * a, "p": w * p}).groupby("id")[["a", "p"]].sum()
+    e = (pv["p"] / pv["a"] - 1).abs()
+    out.update({"PV path: mean error": e.mean(), "PV path: within ±2%": (e <= 0.02).mean(),
+                "PV path: within ±5%": (e <= 0.05).mean(), "PV path: worst": e.max()})
+    band = frame["Duration band"].to_numpy()
+    for lab in DURATION_LABELS:
+        m = band == lab
+        out[f"{lab}: MAPE"] = ape[m].mean() if m.any() else np.nan
+        out[f"{lab}: within ±5%"] = (ape[m] <= 0.05).mean() if m.any() else np.nan
+    out["All rows: MAPE"] = ape.mean()
+    out["All rows: within ±5%"] = (ape <= 0.05).mean()
+    return out
+
+
+HEADLINE = "PV-weighted row error"
+MAIN_COLS = [HEADLINE, "PV path: mean error", "PV path: within ±2%", "PV path: within ±5%", "PV path: worst"]
+BAND_COLS = [f"{lab}: {m}" for lab in DURATION_LABELS for m in ("MAPE", "within ±5%")]
+
+
+def fmt_pct(frame, cols):
+    out = frame.copy()
+    for c in cols:
+        out[c] = out[c].map(lambda v: f"{100 * v:.1f}%")
+    return out
+
+
+# Unseen model points: each fold holds out whole model points in all 32 runs, balanced by deferred period
+mp_table = model_data.groupby(MP_COL)["DefPeriod"].first().astype(str).reset_index()
+
+
+def mp_folds(seed):
+    rng = np.random.default_rng(seed)
+    fold = {}
+    for _, grp in mp_table.groupby("DefPeriod"):
+        ids = grp[MP_COL].to_numpy()
+        ids = ids[rng.permutation(len(ids))]
+        for i, mp in enumerate(ids):
+            fold[mp] = i % N_FOLDS
+    return model_data[MP_COL].map(fold).to_numpy()
+
+
+FOLDS = {s: mp_folds(s) for s in CV_SEEDS}
+fold0 = mp_table[MP_COL].map(dict(zip(model_data[MP_COL], FOLDS[CV_SEEDS[0]]))).rename("Fold")
+show(pd.crosstab(mp_table["DefPeriod"], fold0).reset_index(), "Model points per fold and deferred period (first repeat)")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 4. Building the models
+# MAGIC
+# MAGIC ## 4.1 Candidate terms
+# MAGIC
+# MAGIC - Model 1: the 7 numeric fields and all 28 products of pairs (squares included), 35 candidates.
+# MAGIC - Model 2: the same 35 plus 125 categorical and product terms, 160 candidates (table below).
+
+# COMMAND ----------
+
+# Candidate terms. Model 1 uses the numeric pool only; Model 2 adds indicators, term remaining and products.
+INDICATORS = ["NLP", "NRA", "REV", "LEVEL", "MALE", "SMOKER", "OCC4", "AGE40", "AGE55"]
+NUM_POOL = ([(v,) for v in NUMERIC_FEATURES] +
+            [(a, b) for i, a in enumerate(NUMERIC_FEATURES) for b in NUMERIC_FEATURES[i:]])
+CAT_POOL = ([(c,) for c in INDICATORS] + [("ln_TR",), ("ln_TR", "ln_TR")] +
+            [(a, b) for i, a in enumerate(INDICATORS) for b in INDICATORS[i + 1:] if not {a, b} == {"AGE40", "AGE55"}] +
+            [(c, "ln_TR") for c in INDICATORS] +
+            [(c, v) for c in INDICATORS + ["ln_TR"] for v in NUMERIC_FEATURES])
+POOLS = {"Model 1 – numeric only": NUM_POOL, "Model 2 – numeric, categorical and products": NUM_POOL + CAT_POOL}
+M1, M2 = list(POOLS)
+
+
+def term_name(t):
+    if len(t) == 1:
+        return t[0]
+    if len(t) == 2 and t[0] == t[1]:
+        return f"{t[0]}²"
+    return " × ".join(t)
+
+
+def term_matrix(df, terms):
+    cols = []
+    for t in terms:
+        v = df[t[0]].to_numpy(float)
+        for x in t[1:]:
+            v = v * df[x].to_numpy(float)
+        cols.append(v)
+    return np.column_stack(cols)
+
+
+def forward_select(X, y, k_max):
+    """Forward stepwise: at each step add the candidate that most reduces the squared error on ln(1+VaR)."""
+    Xr = X - X.mean(0)
+    r = y - y.mean()
+    selected = []
+    for _ in range(k_max):
+        norm = (Xr ** 2).sum(0)
+        norm[norm < 1e-9] = np.inf
+        gain = (Xr.T @ r) ** 2 / norm
+        gain[selected] = -1
+        j = int(np.argmax(gain))
+        selected.append(j)
+        q = Xr[:, j] / np.sqrt((Xr[:, j] ** 2).sum())
+        r = r - q * (q @ r)
+        Xr = Xr - np.outer(q, q @ Xr)
+    return selected
+
+
+class Regression:
+    """Least squares on ln(1+VaR) with fixed terms; back to capital with EXP(.) x S - 1 (S = smearing factor)."""
+
+    def __init__(self, terms):
+        self.terms = list(terms)
+
+    def fit(self, df):
+        y = df["Y_LOG"].to_numpy(float)
+        A = np.column_stack([np.ones(len(df)), term_matrix(df, self.terms)])
+        self.beta_ = np.linalg.lstsq(A, y, rcond=None)[0]
+        self.smear_ = float(np.mean(np.exp(y - A @ self.beta_)))
+        return self
+
+    def predict(self, df):
+        A = np.column_stack([np.ones(len(df)), term_matrix(df, self.terms)])
+        return np.exp(A @ self.beta_) * self.smear_ - 1.0
+
+    def table(self):
+        return pd.DataFrame({"Term": ["Intercept"] + [term_name(t) for t in self.terms], "Coefficient": self.beta_})
+
+    def formula(self):
+        t = self.table()
+        return "ln(1+VaR) = " + f"{t.Coefficient[0]:.4f} " + " ".join(f"{b:+.4f}·{n}" for n, b in zip(t.Term[1:], t.Coefficient[1:]))
+
+
+def term_group(t):
+    if all(x in NUMERIC_FEATURES for x in t):
+        return "numeric field or product of two"
+    if len(t) == 1:
+        return "indicator or term remaining"
+    if all(x in INDICATORS for x in t):
+        return "indicator × indicator"
+    if "ln_TR" in t and any(x in INDICATORS for x in t):
+        return "indicator × term remaining"
+    if "ln_TR" in t and t[0] == t[1]:
+        return "term remaining squared"
+    return "indicator or term remaining × numeric field"
+
+
+cand = pd.DataFrame({"Candidate": [term_name(t) for t in NUM_POOL + CAT_POOL], "Group": [term_group(t) for t in NUM_POOL + CAT_POOL]})
+show(cand.groupby("Group")["Candidate"].agg(["size", lambda s: ", ".join(list(s)[:4]) + (" …" if len(s) > 4 else "")]).reset_index()
+     .rename(columns={"size": "Candidates", "<lambda_0>": "Examples"}), f"Candidate terms: Model 1 {len(NUM_POOL)}, Model 2 {len(NUM_POOL) + len(CAT_POOL)}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 4.2 Adding terms one at a time
+# MAGIC
+# MAGIC **Method**
+# MAGIC
+# MAGIC - Forward stepwise: at each step add the candidate that most reduces the squared error on `ln(1 + VaR)`. Refit all coefficients by least squares.
+# MAGIC - Done inside each fitting set, so the term choice is itself tested on unseen model points.
+# MAGIC - Searched up to 40 coefficients, to see where the curve flattens. 40 is a search limit, not a target.
+# MAGIC
+# MAGIC **Look for**
+# MAGIC
+# MAGIC - The gain from each extra coefficient on unseen model points.
+# MAGIC - The point where two coefficients in a row gain less than 0.25 points.
+# MAGIC - The gap between fitting data and unseen model points.
+
+# COMMAND ----------
+
+K_MAX = MAX_COEFFICIENTS - 1          # terms, plus the intercept
+
+
+def stepwise_cv(pool, seed):
+    """Unseen-model-point predictions for every number of terms k, with terms re-selected inside each fold.
+    Also returns the training-set headline error (for the over-fitting check) and the terms chosen per fold."""
+    folds = FOLDS[seed]
+    KS = list(range(1, min(K_MAX, len(pool)) + 1))
+    pred = {k: np.full(len(model_data), np.nan) for k in KS}
+    train_err = {k: [] for k in KS}
+    chosen = []
+    for f in range(N_FOLDS):
+        tr, te = model_data[folds != f], model_data[folds == f]
+        order = forward_select(term_matrix(tr, pool), tr["Y_LOG"].to_numpy(float), len(KS))
+        chosen.append([pool[j] for j in order])
+        for k in KS:
+            m = Regression([pool[j] for j in order[:k]]).fit(tr)
+            pred[k][te.index] = m.predict(te)
+            train_err[k].append(measures(tr, m.predict(tr))[HEADLINE])
+    return pred, {k: float(np.mean(v)) for k, v in train_err.items()}, chosen
+
+
+curve_rows, chosen_by_fold = [], {}
+for name, pool in POOLS.items():
+    for seed in CV_SEEDS:
+        pred, tr_err, chosen = stepwise_cv(pool, seed)
+        chosen_by_fold[(name, seed)] = chosen
+        for k in pred:
+            curve_rows.append({"Model": name, "Repeat": seed, "Coefficients": k + 1, "Training: " + HEADLINE: tr_err[k],
+                               **measures(model_data, pred[k])})
+    print("  stepwise done:", name, flush=True)
+curve_all = pd.DataFrame(curve_rows)
+curve = curve_all.groupby(["Model", "Coefficients"]).mean(numeric_only=True).drop(columns="Repeat").reset_index()
+curve["Gain from this coefficient (points)"] = -100 * curve.groupby("Model")[HEADLINE].diff()
+curve["Repeats where it helps"] = (curve_all.assign(d=curve_all.groupby(["Model", "Repeat"])[HEADLINE].diff())
+                                   .groupby(["Model", "Coefficients"])["d"].apply(lambda d: int((d < 0).sum())).values)
+curve["Training − test gap (points)"] = 100 * (curve[HEADLINE] - curve["Training: " + HEADLINE])
+for name in POOLS:
+    show(fmt_pct(curve[curve["Model"].eq(name) & curve["Coefficients"].le(MAX_COEFFICIENTS)], [HEADLINE, "Training: " + HEADLINE, "PV path: mean error", "PV path: within ±5%",
+                                                    "Years 1-5: MAPE", "Years 6-10: MAPE"])
+         [["Coefficients", HEADLINE, "Gain from this coefficient (points)", "Repeats where it helps", "Training: " + HEADLINE,
+           "Training − test gap (points)", "PV path: mean error", "PV path: within ±5%", "Years 1-5: MAPE", "Years 6-10: MAPE"]].round(2),
+         f"{name}: unseen model points, average of {len(CV_SEEDS)} repeats of the 5-fold split")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Chart 1 – Headline error against the number of coefficients
+# MAGIC
+# MAGIC **Look for:** where the solid line flattens; whether the dashed line (fitting data) pulls away from the solid line (overfitting). The dotted line marks the stopping point of the 0.25-point rule, before the checks in Section 5.
+
+# COMMAND ----------
+
+def choose_size(name):
+    """Add coefficients in the order selected. Stop when two coefficients in a row each earn less than
+    MIN_GAIN_PER_COEFFICIENT points of the headline measure (average of the repeats); keep the size before them."""
+    c_ = curve[curve["Model"].eq(name)].set_index("Coefficients")["Gain from this coefficient (points)"]
+    ks = list(c_.index)
+    size = ks[0]
+    for i, k in enumerate(ks[1:], start=1):
+        nxt = c_.get(ks[i + 1], 0.0) if i + 1 < len(ks) else 0.0
+        if c_[k] < MIN_GAIN_PER_COEFFICIENT and nxt < MIN_GAIN_PER_COEFFICIENT:
+            break
+        size = k
+    return int(size)
+
+
+CHOSEN = {name: choose_size(name) for name in POOLS}
+final_terms, final_models = {}, {}
+for name, pool in POOLS.items():
+    order = forward_select(term_matrix(model_data, pool), model_data["Y_LOG"].to_numpy(float), CHOSEN[name] - 1)
+    final_terms[name] = [pool[j] for j in order]
+    final_models[name] = Regression(final_terms[name]).fit(model_data)
+    print(f"{name}: {CHOSEN[name]} coefficients")
+    print("   " + final_models[name].formula())
+    show(final_models[name].table().round(5), f"{name}: terms in the order selected, fitted on all data (smearing factor S = {final_models[name].smear_:.5f})")
+
+# COMMAND ----------
+
+fig, axes = plt.subplots(1, 2, figsize=(15, 4.8), sharey=True)
+for ax, name in zip(axes, POOLS):
+    c_ = curve[curve["Model"].eq(name)]
+    ax.plot(c_["Coefficients"], 100 * c_[HEADLINE], color=C_INK, marker="o", lw=2, label="Unseen model points")
+    ax.plot(c_["Coefficients"], 100 * c_["Training: " + HEADLINE], color=C_GREY, ls="--", marker="s", ms=4, lw=1.5, label="Fitting data")
+    ax.axvline(CHOSEN[name], color=C_MID, ls=":", lw=1.2, label=f"Stopping point: {CHOSEN[name]} coefficients")
+    ax.set(xlabel="Number of coefficients (including intercept)", title=name)
+    ax.set_xticks(range(2, int(c_["Coefficients"].max()) + 1, 2))
+    ax.legend()
+axes[0].set_ylabel("PV-weighted row error (%)")
+fig.suptitle("Chart 1 – Headline error against the number of coefficients (average of 5 repeats)", y=1.02)
+save_chart(fig, "error_by_coefficients")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation**
+# MAGIC
+# MAGIC **Model 1 – numeric only (average of 5 repeats)**
+# MAGIC
+# MAGIC - Headline error falls from 47.3% (2 coefficients) to 20.1% (6), then to 17.0% (10) and 14.7% (15).
+# MAGIC - The 16th and 17th each gain 0.24 points, so the rule stops at **15 coefficients**.
+# MAGIC - It is flat at about 14.0% from 20 coefficients on: the numeric fields alone cannot go much further.
+# MAGIC
+# MAGIC **Model 2 – numeric, categorical and products**
+# MAGIC
+# MAGIC - Same first terms, so a similar path to 6 coefficients (19.8%). Then 14.3% at 12, 12.0% at 20, **11.4% at 22**.
+# MAGIC - The 23rd and 24th gain 0.16 and 0.12 points, so the rule stops at **22 coefficients**.
+# MAGIC - It keeps falling slowly beyond that, to 9.4% at 40, but at under 0.25 points per coefficient.
+# MAGIC
+# MAGIC **Overfitting**
+# MAGIC
+# MAGIC - Fitting data and unseen model points stay close. The largest gap is 1.81 points (Model 1) and 2.12 points (Model 2), both at 5 coefficients.
+# MAGIC - From 13 coefficients the Model 1 gap is at most 0.26 points; from 7 coefficients the Model 2 gap is at most 0.72 points.
+# MAGIC - No sign of overfitting: the gap does not widen as terms are added. With 57,600 rows this is expected.
+# MAGIC - The 0.25-point rule, not overfitting, sets the size.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 5. Overfitting and overcomplication checks
+# MAGIC
+# MAGIC **Checks on the chosen terms**
+# MAGIC
+# MAGIC 1. How often each term is picked within the chosen size across the 25 fitting sets.
+# MAGIC 2. **Sign check:** the same terms refitted on each of the 25 fitting sets. If a term's sign is not the same in at least 23 of 25, the least stable term is dropped and the check repeated.
+# MAGIC 3. **Backward check:** each term is removed in turn, with the others fixed, and the headline on unseen model points re-measured (average of 5 repeats). If the cheapest term costs less than 0.05 points, it is dropped and the check repeated.
+# MAGIC 4. Overlap between terms (VIF): how far each term is explained by the others. High values mean the terms share information, so individual coefficients should not be read on their own.
+# MAGIC
+# MAGIC **Look for:** terms picked in most fitting sets, stable signs, terms that add nothing, and very high overlap.
+
+# COMMAND ----------
+
+# 1. Is each chosen term picked in the same place across the 25 fitting sets?
+stab_rows = []
+for name in POOLS:
+    k = CHOSEN[name] - 1
+    picks = [tuple(c[:k]) for s in CV_SEEDS for c in chosen_by_fold[(name, s)]]
+    for t in final_terms[name]:
+        stab_rows.append({"Model": name, "Term": term_name(t), "Chosen in (of 25 fitting sets)": sum(t in p for p in picks)})
+    stab_rows.append({"Model": name, "Term": "(same term set as the final model)", "Chosen in (of 25 fitting sets)": sum(set(p) == set(final_terms[name]) for p in picks)})
+show(pd.DataFrame(stab_rows), "How often each final term is selected within the chosen number of terms")
+
+def cv_fixed(terms):
+    """Average measures over the 5 repeats for unseen model points, with the terms fixed."""
+    res = []
+    for s_ in CV_SEEDS:
+        pred = np.full(len(model_data), np.nan)
+        for f in range(N_FOLDS):
+            tr, te = model_data[FOLDS[s_] != f], model_data[FOLDS[s_] == f]
+            pred[te.index] = Regression(terms).fit(tr).predict(te)
+        res.append(measures(model_data, pred))
+    return pd.DataFrame(res).mean().to_dict()
+
+
+# 2. Sign check: each term must keep its sign in at least SIGN_STABLE_MIN of the 25 refits; the least stable is dropped
+#    and the model re-fitted, until every term passes.
+# 3. Backward check: each term must be worth at least MIN_KEEP_POINTS on unseen model points (loss when it is removed);
+#    the least useful is dropped and the check repeated.
+MIN_KEEP_POINTS = 0.05
+dropped_terms = {}
+for name in POOLS:
+    dropped_terms[name] = []
+    while True:
+        betas = np.array([Regression(final_terms[name]).fit(model_data[FOLDS[s_] != f]).beta_ for s_ in CV_SEEDS for f in range(N_FOLDS)])
+        full_b = Regression(final_terms[name]).fit(model_data).beta_
+        same = (np.sign(betas[:, 1:]) == np.sign(full_b[1:])).sum(0)
+        if same.min() >= SIGN_STABLE_MIN:
+            break
+        j = int(np.argmin(same))
+        dropped_terms[name].append((term_name(final_terms[name][j]), f"sign stable in {same[j]} of 25"))
+        final_terms[name] = final_terms[name][:j] + final_terms[name][j + 1:]
+    while len(final_terms[name]) > 1:
+        base_err = cv_fixed(final_terms[name])[HEADLINE]
+        losses = [100 * (cv_fixed(final_terms[name][:j] + final_terms[name][j + 1:])[HEADLINE] - base_err) for j in range(len(final_terms[name]))]
+        j = int(np.argmin(losses))
+        if losses[j] >= MIN_KEEP_POINTS:
+            break
+        dropped_terms[name].append((term_name(final_terms[name][j]), f"worth {losses[j]:+.2f} points"))
+        final_terms[name] = final_terms[name][:j] + final_terms[name][j + 1:]
+    final_models[name] = Regression(final_terms[name]).fit(model_data)
+    print(f"{name}: dropped {dropped_terms[name] or 'none'} -> {len(final_terms[name]) + 1} coefficients")
+    print("   " + final_models[name].formula())
+
+coef_rows = []
+for name in POOLS:
+    betas = np.array([Regression(final_terms[name]).fit(model_data[FOLDS[s_] != f]).beta_ for s_ in CV_SEEDS for f in range(N_FOLDS)])
+    full_b = final_models[name].beta_
+    for i, term in enumerate(["Intercept"] + [term_name(t) for t in final_terms[name]]):
+        coef_rows.append({"Model": name, "Term": term, "All data": full_b[i], "Min over 25 fits": betas[:, i].min(),
+                          "Max over 25 fits": betas[:, i].max(), "Same sign in (of 25)": int((np.sign(betas[:, i]) == np.sign(full_b[i])).sum())})
+show(pd.DataFrame(coef_rows).round(4), "Final terms: coefficients on all data and over the 25 fitting sets")
+
+# 3. Overlap between terms (variance inflation factor): high values mean terms explain each other
+vif_rows = []
+for name in POOLS:
+    X = term_matrix(model_data, final_terms[name])
+    for i, t in enumerate(final_terms[name]):
+        others = np.column_stack([np.ones(len(X)), np.delete(X, i, axis=1)])
+        resid = X[:, i] - others @ np.linalg.lstsq(others, X[:, i], rcond=None)[0]
+        r2 = 1 - resid.var() / X[:, i].var()
+        vif_rows.append({"Model": name, "Term": term_name(t), "VIF": 1 / max(1 - r2, 1e-12)})
+vif_df = pd.DataFrame(vif_rows)
+show(vif_df.groupby("Model")["VIF"].agg(Terms="size", Median="median", Max="max",
+                                        Above_100=lambda v: int((v > 100).sum())).round(1).reset_index(), "Overlap between the final terms (VIF): summary")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation**
+# MAGIC
+# MAGIC **Term choice**
+# MAGIC
+# MAGIC - The first terms are stable: `ln_PV_Commuted × ln_PV_Claims`, `ln_Sick_Recovery²` and `ln_PV_Claims` are picked in all 25 fitting sets in both models.
+# MAGIC - Later terms are interchangeable. The exact term set is repeated in only 4 (Model 1) and 0 (Model 2) of 25 sets.
+# MAGIC - Some Model 2 terms are rarely picked: `MALE × ln_Sick_Recovery` and `LEVEL × ln_TR` in 3 of 25, `ln_TR × ln_Active_Sick_Move` in 5, `AGE40 × ln_SAR_Active` in 6.
+# MAGIC - Hypothesis: products of log fields carry much the same information, so different combinations give almost the same fit.
+# MAGIC
+# MAGIC **Terms dropped**
+# MAGIC
+# MAGIC - Model 1, 15 → **10 coefficients**. Five terms add nothing once the others are present: `ln_SAR_Sick²`, `ln_SAR_Sick × ln_Active_Sick_Move`, `ln_PV_Commuted × ln_Active_Sick_Move`, `ln_SAR_Active`, `ln_PV_Commuted` (each worth between −0.34 and +0.01 points).
+# MAGIC   - Removing `ln_SAR_Sick²` improves the headline by 0.34 points: stepwise order does not guarantee every term still helps at the end.
+# MAGIC - Model 2, 22 → **18 coefficients**.
+# MAGIC   - Sign check: `ln_Sick_Recovery²` (same sign in 16 of 25) and `ln_Sick_Recovery` (18 of 25).
+# MAGIC   - Backward check: `MALE × ln_Sick_Recovery` (−0.05 points) and `ln_PV_Claims` (+0.01 points).
+# MAGIC - After the checks, every coefficient in both models keeps its sign in all 25 refits.
+# MAGIC
+# MAGIC **Overlap**
+# MAGIC
+# MAGIC - VIFs are high: Model 1 median 131.7, max 527.0 (8 of 9 terms above 100); Model 2 median 453.8, max 4,333.5 (12 of 17 above 100).
+# MAGIC - The predictions are stable, but no single coefficient has a meaning of its own. Read each formula as a whole.
+# MAGIC - This is the cost of building curvature from products of logs.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 6. Categorical inputs and products of factors
+# MAGIC
+# MAGIC ## 6.1 What each categorical input is worth in Model 2
+# MAGIC
+# MAGIC - For each input, all Model 2 terms that use it are removed and the model refitted (no re-selection). Measured on unseen model points, average of 5 repeats.
+# MAGIC - Inputs with no term in Model 2 show zero loss.
+# MAGIC
+# MAGIC **Look for:** the loss on the headline and on the early years when an input is removed.
+
+# COMMAND ----------
+
+# Value of each categorical input inside Model 2: remove every term that uses it, refit, and measure the loss
+INPUT_LABELS = {"NLP": "RP/NLP", "NRA": "NRA vs non-NRA", "REV": "Guaranteed/Reviewable", "LEVEL": "Escalating/Level",
+                "MALE": "Sex", "SMOKER": "Smoker", "OCC4": "Occupation class", "AGE40": "Entry age", "ln_TR": "Term remaining"}
+full_terms = final_terms[M2]
+full = cv_fixed(full_terms)
+drop_rows = [{"Input removed": "(none – Model 2 as chosen)", "Terms removed": 0, "Coefficients": len(full_terms) + 1, **full}]
+for key, lab in INPUT_LABELS.items():
+    keys = {"AGE40", "AGE55"} if key == "AGE40" else {key}
+    keep = [t for t in full_terms if not keys & set(t)]
+    if len(keep) == len(full_terms):
+        drop_rows.append({"Input removed": lab, "Terms removed": 0, "Coefficients": len(full_terms) + 1, **full})
+        continue
+    drop_rows.append({"Input removed": lab, "Terms removed": len(full_terms) - len(keep), "Coefficients": len(keep) + 1, **cv_fixed(keep)})
+cat_test = pd.DataFrame(drop_rows)
+cat_test["Loss when removed (points)"] = 100 * (cat_test[HEADLINE] - full[HEADLINE])
+show(fmt_pct(cat_test, [HEADLINE, "PV path: mean error", "PV path: within ±5%", "Years 1-5: MAPE", "Years 6-10: MAPE"])
+     [["Input removed", "Terms removed", "Coefficients", HEADLINE, "Loss when removed (points)", "PV path: mean error",
+       "PV path: within ±5%", "Years 1-5: MAPE", "Years 6-10: MAPE"]].round(2),
+     "Value of each categorical input in Model 2: all its terms removed (unseen model points, average of 5 repeats)")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation**
+# MAGIC
+# MAGIC - Model 2 as chosen: headline 11.4%, PV path error 7.1%, 47.2% of paths within ±5%, years 1–5 error 9.9% (average of 5 repeats).
+# MAGIC - **Term remaining is the most valuable input:** 4 terms; removing them costs 3.64 points (headline 15.0%), years 1–5 error 9.9% → 11.7%.
+# MAGIC - **Guaranteed/Reviewable is next:** 1 term (`REV × ln_PV_Premiums`); removing it costs 1.94 points, and paths within ±5% fall from 47.2% to 38.2%.
+# MAGIC   - Hypothesis: a Reviewable premium does not offset capital in the same way as a Guaranteed one, so the premium field needs a different weight.
+# MAGIC - **Escalating/Level (0.29 points) and entry age (0.24 points):** one term each, small gains, both close to the 0.25-point bar.
+# MAGIC - **RP/NLP, NRA against non-NRA, sex, smoker, occupation:** no term in Model 2. Once the cashflow fields and term remaining are in, they add nothing measurable.
+# MAGIC   - For RP/NLP this agrees with the exploratory notebook: RP and NLP capital have the same shape.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 6.2 Products of factors, checked directly
+# MAGIC
+# MAGIC **Question:** does a product of two factors, for example term remaining × Guaranteed/Reviewable, improve Model 2?
+# MAGIC
+# MAGIC - Factor × factor and factor × term remaining products were already candidates in the stepwise search (Section 4.1). Only `LEVEL × ln_TR` was picked.
+# MAGIC - Here each product is added directly to Model 2 as chosen, without re-selection, and measured on unseen model points (average of 5 repeats).
+# MAGIC - Also tested: three-way products, factor × term remaining × cashflow field, for Reviewable and NRA. These are not in the stepwise candidates.
+# MAGIC - Policy term is not tested: it is excluded as an input. Term remaining is used instead.
+# MAGIC
+# MAGIC **Look for:** a gain of at least 0.25 points on the headline, and no loss in years 1–5.
+
+# COMMAND ----------
+
+# Products of factors, added one at a time to Model 2 as chosen (no re-selection), unseen model points, average of 5 repeats.
+# Includes three-way products (factor x term remaining x cashflow field), which are not in the stepwise candidates.
+SHOW_COLS = [HEADLINE, "PV path: mean error", "PV path: within ±5%", "Years 1-5: MAPE", "Years 6-10: MAPE"]
+INT_TESTS = {"REV × ln_TR": [("REV", "ln_TR")], "NRA × ln_TR": [("NRA", "ln_TR")], "NLP × ln_TR": [("NLP", "ln_TR")],
+             "REV × ln_TR, with REV": [("REV", "ln_TR"), ("REV",)],
+             "REV × NRA": [("REV", "NRA")], "REV × NLP": [("REV", "NLP")], "REV × LEVEL": [("REV", "LEVEL")], "NRA × NLP": [("NRA", "NLP")]}
+for c in ["REV", "NRA"]:
+    for v in NUMERIC_FEATURES:
+        INT_TESTS[f"{c} × ln_TR × {v}"] = [(c, "ln_TR", v)]
+base_terms = final_terms[M2]
+already = {term_name(t) for t in base_terms}
+int_base = cv_fixed(base_terms)
+int_rows = [{"Added to Model 2": "(none – Model 2 as chosen)", "Coefficients": len(base_terms) + 1, **{k: int_base[k] for k in SHOW_COLS}, "Gain (points)": 0.0}]
+for label, add in INT_TESTS.items():
+    if any(term_name(t) in already for t in add):
+        continue
+    r_ = cv_fixed(base_terms + add)
+    int_rows.append({"Added to Model 2": label, "Coefficients": len(base_terms) + 1 + len(add), **{k: r_[k] for k in SHOW_COLS},
+                     "Gain (points)": round(100 * (int_base[HEADLINE] - r_[HEADLINE]), 2)})
+int_test = pd.DataFrame(int_rows)
+show(fmt_pct(int_test, SHOW_COLS)[["Added to Model 2", "Coefficients", HEADLINE, "Gain (points)"] + SHOW_COLS[1:]], "Products of factors added to Model 2 one at a time (unseen model points, average of 5 repeats)")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation**
+# MAGIC
+# MAGIC - Model 2 as chosen: headline 11.4%, 47.2% of paths within ±5% on PV, years 1–5 error 9.9%.
+# MAGIC - **No product reaches the 0.25-point bar.** The best gain is 0.24 points (`NRA × ln_TR × ln_Sick_Recovery`).
+# MAGIC - **Reviewable × term remaining adds nothing:** −0.05 points on its own, 0.10 points with `REV` added. Three-way Reviewable terms gain at most 0.15 points.
+# MAGIC   - Hypothesis: `REV × ln_PV_Premiums` and the four term-remaining terms already carry this effect.
+# MAGIC - **Factor × factor adds nothing:** `REV × NRA`, `REV × NLP`, `REV × LEVEL` and `NRA × NLP` each gain 0.00 to 0.03 points.
+# MAGIC - **NRA × term remaining is the only near miss:** 0.12 points alone, 0.14 to 0.24 points with a cashflow field.
+# MAGIC   - It raises paths within ±5% from 47.2% to 50.3% (`NRA × ln_TR`), but years 1–5 error rises from 9.9% to 10.1%.
+# MAGIC   - Early durations come first, so it is not added. Kept as a point for decision (Section 8).
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 7. Results
+# MAGIC
+# MAGIC ## 7.1 Overall, on unseen model points
+# MAGIC
+# MAGIC - First repeat of the 5-fold split, so all models use the same folds.
+
+# COMMAND ----------
+
+E3_TERMS = [("ln_PV_Commuted",), ("ln_PV_Claims",), ("ln_Active_Sick_Move",), ("ln_Sick_Recovery",), ("ln_SAR_Sick", "ln_Sick_Recovery")]
+
+
+def cv_predict(make, seed):
+    folds = FOLDS[seed]
+
+    def one(f):
+        with threadpool_limits(limits=1):
+            tr, te = model_data[folds != f], model_data[folds == f]
+            return te.index, make().fit(tr).predict(te)
+
+    pred = np.full(len(model_data), np.nan)
+    for idx, p in Parallel(n_jobs=N_FOLDS)(delayed(one)(f) for f in range(N_FOLDS)):
+        pred[idx] = p
+    return pred
+
+
+SEED0 = CV_SEEDS[0]
+NAME1, NAME2 = f"{M1} ({len(final_terms[M1]) + 1} coefficients)", f"{M2} ({len(final_terms[M2]) + 1} coefficients)"
+MODELS = {"E3 – earlier work (6 coefficients)": lambda: Regression(E3_TERMS),
+          NAME1: lambda: Regression(final_terms[M1]),
+          NAME2: lambda: Regression(final_terms[M2])}
+cv_pred = {n: cv_predict(mk, SEED0) for n, mk in MODELS.items()}
+results = pd.DataFrame([{"Model": n, **measures(model_data, p)} for n, p in cv_pred.items()])
+show(fmt_pct(results, MAIN_COLS[:4] + ["All rows: MAPE", "All rows: within ±5%"])[["Model"] + MAIN_COLS[:4] + ["PV path: worst", "All rows: MAPE", "All rows: within ±5%"]].round(3),
+     "Results on unseen model points (first repeat of the 5-fold split): headline and PV of VaR per path")
+show(fmt_pct(results, BAND_COLS)[["Model"] + BAND_COLS], "Results by duration band: mean % error and share within ±5%")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation**
+# MAGIC
+# MAGIC | | E3 | Model 1 | Model 2 |
+# MAGIC |---|---|---|---|
+# MAGIC | Coefficients | 6 | 10 | 18 |
+# MAGIC | 1. PV-weighted row error | 18.3% | 14.8% | **11.3%** |
+# MAGIC | 2. PV path: mean error | 12.8% | 9.7% | **7.1%** |
+# MAGIC | 2. PV path: within ±2% | 8.6% | 10.5% | **20.5%** |
+# MAGIC | 2. PV path: within ±5% | 23.0% | 29.7% | **47.0%** |
+# MAGIC | 2. PV path: worst | 50.5% | 46.3% | **35.8%** |
+# MAGIC | 3. Years 1–5: mean error | 18.4% | 13.9% | **9.9%** |
+# MAGIC | 3. Years 6–10: mean error | 18.6% | 10.9% | **9.3%** |
+# MAGIC
+# MAGIC - Model 2 is the best on every measure. Against Model 1 it gains 3.5 points on the headline for 8 more coefficients.
+# MAGIC - Both beat E3, most on the PV per path and the early years.
+# MAGIC - Model 2 still leaves just over half the paths outside ±5% on PV.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 7.2 By projection year and by path
+# MAGIC
+# MAGIC ### Chart 2 – Mean % error by projection year
+# MAGIC
+# MAGIC **Look for:** a low line in the early years, which carry most of the PV; spikes in final years (10, 25, 40).
+# MAGIC
+# MAGIC ### Chart 3 – PV of VaR per scenario path
+# MAGIC
+# MAGIC **Look for:** left, how quickly each line reaches 100% (share of paths within a given PV error); right, points on the diagonal.
+
+# COMMAND ----------
+
+STYLES = dict(zip(MODELS, [(C_GREY, ":", "^"), (C_MID, "--", "s"), (C_INK, "-", "o")]))
+fig, ax = plt.subplots(figsize=(11, 4.6))
+year_tab = {}
+for n, p in cv_pred.items():
+    ape = np.abs(p - model_data[TARGET_COL]) / model_data[TARGET_COL]
+    by = ape.groupby(model_data[YEAR_COL]).mean()
+    year_tab[n.split(" (")[0]] = by
+    colr, ls, mk = STYLES[n]
+    ax.plot(by.index, 100 * by.values, color=colr, ls=ls, marker=mk, ms=3, lw=1.8, label=n)
+ax.set(xlabel="Projection year", ylabel="Mean % error", title="Chart 2 – Mean % error by projection year, unseen model points")
+ax.legend(fontsize=8)
+save_chart(fig, "error_by_year")
+show(fmt_pct(pd.DataFrame(year_tab).loc[[1, 2, 3, 5, 6, 10, 11, 25, 26, 40]].reset_index(), list(year_tab)), "Mean % error in selected projection years")
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 4.6))
+for n, p in cv_pred.items():
+    w = model_data["pv_weight"]
+    pv = pd.DataFrame({"a": w * model_data[TARGET_COL], "p": w * p, "id": model_data["Path_ID"]}).groupby("id")[["a", "p"]].sum()
+    e = np.sort(100 * (pv["p"] / pv["a"] - 1).abs().to_numpy())
+    colr, ls, mk = STYLES[n]
+    axes[0].plot(e, 100 * np.arange(1, len(e) + 1) / len(e), color=colr, ls=ls, lw=2, label=n)
+axes[0].axvline(2, color=C_GREY, lw=0.8)
+axes[0].axvline(5, color=C_GREY, lw=0.8)
+axes[0].set(xlim=(0, 20), xlabel="Absolute % error in PV of VaR of the path", ylabel="Share of scenario paths (%)",
+            title="Share of paths within a given PV error")
+axes[0].legend(fontsize=8, loc="lower right")
+best = NAME2 if results.set_index("Model").loc[NAME2, HEADLINE] <= results.set_index("Model").loc[NAME1, HEADLINE] else NAME1
+w = model_data["pv_weight"]
+pv = pd.DataFrame({"a": w * model_data[TARGET_COL], "p": w * cv_pred[best], "id": model_data["Path_ID"]}).groupby("id")[["a", "p"]].sum()
+axes[1].scatter(pv["a"], pv["p"], s=6, alpha=0.4, color=C_MID, label="Scenario path")
+lim = [pv.min().min(), pv.max().max()]
+axes[1].plot(lim, lim, color=C_INK, ls="--", lw=1.2, label="Predicted = actual")
+axes[1].set(xscale="log", yscale="log", xlabel="Actual PV of VaR", ylabel="Predicted PV of VaR", title=f"PV per path: {best.split(' (')[0]}")
+axes[1].legend(loc="upper left")
+fig.suptitle("Chart 3 – PV of VaR per scenario path, unseen model points", y=1.02)
+save_chart(fig, "pv_per_path")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation**
+# MAGIC
+# MAGIC - **Year 1 is still the weakest early year:** Model 2 12.1%, Model 1 16.8%, E3 23.2%. Model 2 falls to 8.5% by year 5.
+# MAGIC   - This matters: years 1–5 hold 36.8% of the PV.
+# MAGIC   - Hypothesis: in year 1 some fields carry little information (for deferred 52, Sick Recovery is zero in year 1), so the formula has less to work with.
+# MAGIC - All models spike in the final year of each term (years 10, 25 and 40), where capital is small. Model 2: 11.9%, 14.4% and 26.2%. Years 26–40 hold only 4.4% of the PV.
+# MAGIC - Model 2 is below Model 1 in every year except 23, 38 and 39. The gap is widest in years 1 to 3 (4.1 to 6.1 points).
+# MAGIC - Chart 3 (left): at ±5% Model 2 covers 47.0% of paths, Model 1 29.7%, E3 23.0%.
+# MAGIC - Chart 3 (right): Model 2's path PVs lie along the diagonal, with a wider spread for the largest paths.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 7.3 Headline error by segment
+# MAGIC
+# MAGIC **Look for:** segments where a model is much worse than its overall figure, and whether Model 2 beats Model 1 everywhere.
+
+# COMMAND ----------
+
+seg_rows = []
+for cut in ["DefPeriod", "Benefit Period", "Premium Segment", "Contract_Type", "Benefit Type", "Term"]:
+    for lev, idx in model_data.groupby(model_data[cut].astype(str)).groups.items():
+        sub_ = model_data.loc[idx]
+        row = {"Cut": cut, "Level": lev}
+        for n, p in cv_pred.items():
+            row[n.split(" (")[0]] = measures(sub_, p[idx])[HEADLINE]
+        seg_rows.append(row)
+seg = pd.DataFrame(seg_rows)
+show(fmt_pct(seg, [c for c in seg.columns if c not in ("Cut", "Level")]), "PV-weighted row error by segment, unseen model points")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC **Interpretation**
+# MAGIC
+# MAGIC - Model 2 beats Model 1 and E3 in every segment shown.
+# MAGIC - **Deferred 1 is the weak spot:** 12.2% (Model 2) against 6.3% (DP 13) and 6.2% (DP 52). It holds most of the capital, so it drives the headline.
+# MAGIC - **Reviewable** is still harder than Guaranteed: 12.7% against 10.2% (Model 2), despite the `REV` term.
+# MAGIC - Benefit period: STIP5 12.6%, STIP1 11.7%, NRA 11.1%, STIP2 9.5% (Model 2).
+# MAGIC - RP and NLP are close (11.0% and 11.6%), as expected.
+# MAGIC - Term 10, 25 and 40 are within 0.7 points of each other.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 8. Conclusions
+# MAGIC
+# MAGIC **Test results**
+# MAGIC
+# MAGIC - Best regression: **Model 2 (18 coefficients)**. Headline 11.3%, PV path error 7.1%, 47.0% of paths within ±5%, years 1–5 error 9.9%.
+# MAGIC - Against E3 (18.3%, 12.8%, 23.0%, 18.4%) and Model 1 at 10 coefficients (14.8%, 9.7%, 29.7%, 13.9%).
+# MAGIC - The gain over Model 1 comes from term remaining (3.64 points) and Guaranteed/Reviewable (1.94 points), each through products with the cashflow fields.
+# MAGIC - RP/NLP, NRA, sex, smoker and occupation add nothing measurable.
+# MAGIC - Products of factors, including Reviewable × term remaining, add nothing when tested directly (Section 6.2). NRA × term remaining is the closest, at up to 0.24 points.
+# MAGIC
+# MAGIC **Overfitting and complexity**
+# MAGIC
+# MAGIC - No overfitting: fitting and unseen errors stay within 0.72 points from 7 coefficients on.
+# MAGIC - The checks removed 5 terms from Model 1 and 4 from Model 2 that added nothing or had unstable signs. Every remaining coefficient keeps its sign in all 25 refits.
+# MAGIC - But the terms overlap heavily and later terms are interchangeable. Read the formula as a whole, not term by term.
+# MAGIC - Two Model 2 terms are borderline: `LEVEL × ln_TR` (0.29 points) and `AGE40 × ln_SAR_Active` (0.24 points), each picked in few fitting sets.
+# MAGIC
+# MAGIC **Points for decision**
+# MAGIC
+# MAGIC 1. **Size against accuracy.** Each step beyond 22 coefficients gains under 0.25 points; 40 coefficients reach 9.4%. Is 18 coefficients and 47% of paths within ±5% acceptable for pricing?
+# MAGIC 2. **Term remaining** is the most valuable input in Model 2. It was earlier limited to the Reviewable discount. Confirm it is acceptable as a general input.
+# MAGIC 3. **Borderline terms.** Keep `LEVEL × ln_TR` and `AGE40 × ln_SAR_Active` (18 coefficients), or drop them (16 coefficients). Each costs 0.29 and 0.24 points when dropped alone; dropping both together is not tested here.
+# MAGIC 4. **NRA × term remaining.** Raises paths within ±5% on PV from 47.2% to about 50%, but worsens years 1–5 slightly. Not added, as early durations come first.
+# MAGIC 5. **Year 1 and deferred 1** are the weakest areas. Hypothesis: a fit that gives each row its PV weight would put more weight on them. To be tested.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC # 9. Outputs
+# MAGIC
+# MAGIC - Tables and charts are saved in the output sub-folder printed in Section 0. Nothing existing is overwritten.
+# MAGIC - Includes the predictions for unseen model points for every model.
+
+# COMMAND ----------
+
+for name, frame in {"01_stepwise_curve": curve, "02_stepwise_curve_by_repeat": curve_all, "03_categorical_test": cat_test,
+                    "04_results": results, "05_segments": seg,
+                    "06_final_terms": pd.concat([final_models[n].table().assign(Model=n) for n in POOLS]),
+                    "07_coefficient_stability": pd.DataFrame(coef_rows), "08_term_selection_stability": pd.DataFrame(stab_rows),
+                    "09_vif": vif_df, "10_interaction_test": int_test}.items():
+    save_csv(frame, name)
+pred_out = model_data[[RUN_COL, PRICING_RUN_COL, MP_COL, YEAR_COL, "Contract_Type", "Premium Segment", "Benefit Type", "Benefit Period",
+                       "DefPeriod", "Age", "OccClass", "Sex", "Smoker", TARGET_COL]].copy()
+for n, p in cv_pred.items():
+    pred_out["CV_" + n.split(" (")[0].split(" –")[0]] = p
+save_csv(pred_out, "projection_level_predictions_unseen_model_points")
+print("Outputs:", OUTPUT_DIR)

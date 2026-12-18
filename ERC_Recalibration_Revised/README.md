@@ -159,3 +159,11 @@ The v6 notebook is split into two notebooks. v6 is kept unchanged.
 - Then a sign check (same sign in at least 23 of 25 refits) and a backward check (each term must be worth at least 0.05 points on unseen model points).
 - A drop-input test shows what each categorical input is worth in Model 2.
 - Benchmark: the earlier E3 formula. No decision trees anywhere. No Excel calculator. Run time: about 5 to 10 minutes.
+
+# v10 – model training: v9 plus a direct check on products of factors
+
+`IP_ERC_Proxy_v10_Model_Training` (.py / .ipynb). v9 is kept unchanged.
+
+- Same models, settings and results as v9.
+- New Section 6.2: products of factors (for example Reviewable × term remaining, NRA × term remaining, Reviewable × NRA) and three-way products (factor × term remaining × cashflow field) are added to Model 2 one at a time and measured on unseen model points.
+- None reaches the 0.25-point bar; NRA × term remaining is the closest. Run time: about 7 to 12 minutes.
