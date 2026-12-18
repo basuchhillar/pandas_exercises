@@ -177,3 +177,12 @@ The v6 notebook is split into two notebooks. v6 is kept unchanged.
 - Step 3: selecting the model: 0.25-point rule, sign and backward checks, value of each input, products of factors, comparison with the pre-recalibration model.
 - Step 4: the selected model in detail: actual against modelled VaR by projection year for each rating factor, PV of VaR by rating factor and by ERC scenario, over- or under-statement by year, years 1–5 by rating factor, largest path errors, error by segment.
 - Run time: about 8 to 12 minutes. Outputs go to `outputs_v11_model_fitting`.
+
+# v12 – model fitting without policyholder factors
+
+`IP_ERC_Proxy_v12_Model_Fitting` (.py / .ipynb). v11 is kept unchanged.
+
+- Entry age, sex, smoker status and occupation class removed as inputs; shown only as reporting cuts in Step 4.
+- NLP, NRA, Reviewable and Level × term remaining always included in Model 2.
+- Product flag × term remaining × cashflow field added to the stepwise candidates (114 in all).
+- Selected model: Model 2, 17 coefficients.
